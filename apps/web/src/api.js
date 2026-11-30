@@ -291,8 +291,26 @@ export function searchStream({ key, bookSourceUrl, bookSourceGroup, bookSourceBu
   })
 }
 
-/** 下载网络书为 TXT / EPUB，返回 Blob 与建议文件名。 */
-export async function downloadBook(bookUrl, format = 'txt') {
+/**
+ * 书架实时流：任意设备改了书名/作者/分类/分组/封面或删书，这里立刻收到。
+ * 断线由 EventSource 自动重连；调用方返回的 close 可用于组件卸载。
+ */
+export function shelfStream(onBook, onDelete, onOpen) {
+  const source = new EventSource(`${BASE}${withToken('/shelfSSE')}`)
+  source.onopen = () => onOpen?.()
+  source.onmessage = (event) => {
+    try {
+      const payload = JSON.parse(event.data)
+      if (payload?.type === 'book' && payload.book) onBook?.(payload.book)
+      else if (payload?.type === 'delete' && Array.isArray(payload.bookUrls)) onDelete?.(payload.bookUrls)
+    } catch {
+      /* ignore malformed frame */
+    }
+  }
+  return () => source.close()
+}
+
+/** 下载网络书为 TXT / EPUB，返回 Blob 与建议文件名。 */export async function downloadBook(bookUrl, format = 'txt') {
   const query = new URLSearchParams({ bookUrl, format })
   const token = getToken()
   const response = await fetch(`${BASE}${withToken(`/exportBook?${query}`)}`, {

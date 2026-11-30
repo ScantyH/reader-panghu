@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import BookDetail from '../components/BookDetail.vue'
-import { api, coverOf } from '../api.js'
+import { api, coverOf, shelfStream } from '../api.js'
 import { shelfCorners, shelfCornerModes } from '../use-shelf-corners.js'
 import { sortBooks } from '../use-shelf-sort.js'
 
@@ -34,6 +34,9 @@ const isMobile = ref(false)
 /** 封面加载失败的书，回退成书名占位，避免显示破图 */
 const brokenCovers = reactive(new Set())
 let pressTimer = 0
+/** 书架实时流：别的设备（App / 另一台网页）保存后，本页不刷新也能看到新信息 */
+let closeShelfStream = null
+let shelfStreamRetry = 0
 
 // 从设置里的「批量管理」进来时带 ?manage=1；点底栏「书架」回到普通模式
 watch(
@@ -272,6 +275,32 @@ async function load() {
 }
 
 let fillingChapters = false
+/** 服务端推来的一本书：合并进当前列表（不存在则新增），并通知外壳刷新侧栏 */
+function applyShelfBook(book) {
+  if (!book?.bookUrl) return
+  const index = books.value.findIndex((item) => item.bookUrl === book.bookUrl)
+  if (index >= 0) books.value.splice(index, 1, { ...books.value[index], ...book })
+  else books.value.unshift(book)
+  books.value = [...books.value]
+  brokenCovers.delete(book.bookUrl)
+  window.dispatchEvent(new Event('rp-shelf-updated'))
+}
+
+function applyShelfDelete(bookUrls) {
+  const removed = new Set(bookUrls || [])
+  if (!removed.size) return
+  books.value = books.value.filter((item) => !removed.has(item.bookUrl))
+  for (const url of removed) brokenCovers.delete(url)
+  window.dispatchEvent(new Event('rp-shelf-updated'))
+}
+
+function subscribeShelf() {
+  closeShelfStream?.()
+  closeShelfStream = shelfStream(applyShelfBook, applyShelfDelete, () => {
+    shelfStreamRetry = 0
+  })
+}
+
 /** 老书如果还是 0 章，进入书架时后台补拉一次目录，最多同时补 5 本 */
 async function fillMissingChapterCounts(list) {
   if (fillingChapters) return
@@ -314,8 +343,10 @@ async function cache(book) {
 
 async function saveEdited(book) {
   try {
-    await api.saveBook(book)
+    const saved = await api.saveBook(book)
     editing.value = null
+    // 先就地更新，SSE 只会再合并一次，避免等整架重新拉取
+    applyShelfBook(saved || book)
     window.__toast?.('已保存')
     await load()
   } catch (error) {
@@ -433,10 +464,14 @@ function openMore(book) {
 onMounted(() => {
   updateMobile()
   window.addEventListener('resize', updateMobile)
+  subscribeShelf()
   load()
 })
 
-onBeforeUnmount(() => window.removeEventListener('resize', updateMobile))
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', updateMobile)
+  closeShelfStream?.()
+})
 </script>
 
 <template>
@@ -558,6 +593,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', updateMobile))
             @error="brokenCovers.add(book.bookUrl)"
           />
           <div v-else class="placeholder">{{ book.name }}</div>
+          <span v-if="book.kind" class="shelf-kind">{{ book.kind }}</span>
           <div v-if="progressOf(book)" class="progress"><i :style="{ width: progressOf(book) + '%' }" /></div>
           <span
             v-if="shelfCornerModes.group !== 'hidden'"
@@ -592,14 +628,21 @@ onBeforeUnmount(() => window.removeEventListener('resize', updateMobile))
 
         <div v-if="layout !== 'cover'" class="shelf-info">
           <h3 class="shelf-title">{{ book.name }}</h3>
-          <p class="shelf-line">{{ book.author || '未知作者' }} · 共 {{ book.totalChapterNum || 0 }} 章</p>
+          <p class="shelf-line">
+            {{ book.author || '未知作者' }}
+            <template v-if="book.kind"> · {{ book.kind }}</template>
+            · 共 {{ book.totalChapterNum || 0 }} 章
+          </p>
           <p class="shelf-line shelf-read">{{ readText(book) }}</p>
           <p class="shelf-line">{{ updatedAgo(book) }}：{{ latestName(book) }}</p>
           <p class="shelf-line shelf-intro">{{ book.intro || '' }}</p>
         </div>
         <!-- 手机封面模式：书名 / 作者 / 进度 -->
         <h3 v-else class="shelf-cover-title">{{ book.name }}</h3>
-        <p v-if="layout === 'cover'" class="shelf-cover-author">{{ book.author || '未知作者' }}</p>
+        <p v-if="layout === 'cover'" class="shelf-cover-author">
+          {{ book.author || '未知作者' }}
+          <template v-if="book.kind"> · {{ book.kind }}</template>
+        </p>
         <div
           v-if="layout === 'cover' && progressOf(book)"
           class="shelf-card-progress"
@@ -630,6 +673,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', updateMobile))
           <div class="info-meta">
             <h2>{{ infoBook.name }}</h2>
             <p class="info-line">{{ infoBook.author || '未知作者' }} · 共 {{ infoBook.totalChapterNum || 0 }} 章</p>
+            <p class="info-line">分类：{{ infoBook.kind || '未分类' }}</p>
             <p class="info-line info-read">{{ readText(infoBook) }}</p>
             <p class="info-line">{{ updatedAgo(infoBook) }}：{{ latestName(infoBook) }}</p>
           </div>

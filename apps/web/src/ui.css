@@ -3221,3 +3221,23 @@ body.dp-panel-open { overflow: hidden; }
   font-size: 17px;
   font-weight: 700;
 }
+
+/* 分类角标：书架封面左下角，随保存即时更新 */
+.shelf-kind {
+  position: absolute;
+  left: 6px;
+  bottom: 10px;
+  z-index: 2;
+  max-width: calc(100% - 12px);
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}

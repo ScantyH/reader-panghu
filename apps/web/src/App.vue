@@ -173,12 +173,14 @@ onMounted(() => {
   window.addEventListener('resize', updateMobile)
   window.addEventListener('rp-user-updated', loadAuth)
   window.addEventListener('rp-layout-updated', loadSidebarBooks)
+  window.addEventListener('rp-shelf-updated', loadSidebarBooks)
   document.addEventListener('click', closeUserInfo)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateMobile)
   window.removeEventListener('rp-user-updated', loadAuth)
   window.removeEventListener('rp-layout-updated', loadSidebarBooks)
+  window.removeEventListener('rp-shelf-updated', loadSidebarBooks)
   document.removeEventListener('click', closeUserInfo)
 })
 

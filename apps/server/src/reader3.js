@@ -414,6 +414,7 @@ async function primeBook(book) {
       if (quota) return fail(quota)
     }
     const saved = store.saveBook(book)
+    notifyBook(req, saved)
     primeBook(saved).catch(() => {})
     return ok(saved)
   })
@@ -426,18 +427,24 @@ async function primeBook(book) {
       if (quota) return fail(quota)
     }
     const saved = store.saveBooks(list)
+    for (const item of saved) notifyBook(req, item)
     for (const book of list) primeBook(store.getBook(String(book?.bookUrl ?? '')) || book).catch(() => {})
     return ok(saved)
   })
 
   app.post('/reader3/deleteBook', async (req) => {
     const url = String(req.body?.bookUrl ?? '')
-    return ok(store.deleteBook(url) ? '删除成功' : '书籍不存在')
+    const deleted = store.deleteBook(url)
+    if (deleted) notifyDeleted(req, url)
+    return ok(deleted ? '删除成功' : '书籍不存在')
   })
 
   app.post('/reader3/deleteBooks', async (req) => {
     const list = Array.isArray(req.body) ? req.body : []
-    return ok({ deleted: store.deleteBooks(list.map((book) => String(book?.bookUrl ?? ''))) })
+    const urls = list.map((book) => String(book?.bookUrl ?? '')).filter(Boolean)
+    const deleted = store.deleteBooks(urls)
+    if (deleted) notifyDeleted(req, urls)
+    return ok({ deleted })
   })
 
   /** Server-authoritative progress: the stored row always keeps the newest write. */
@@ -497,6 +504,69 @@ async function primeBook(book) {
     })
   })
 
+  /* ------------------------------------------------------- shelf change feed */
+
+  // 书架变更推送：网页 / App 在任意设备改了书名、作者、分类、分组、封面或删除书籍，
+  // 其它在线页面立即收到并合并，不需要手动刷新页面。
+  const shelfClients = new Set()
+
+  const broadcastShelf = (userId, payload) => {
+    const frame = `data: ${JSON.stringify(payload)}\n\n`
+    for (const client of shelfClients) {
+      if (client.userId !== userId) continue
+      try {
+        client.res.write(frame)
+      } catch {
+        shelfClients.delete(client)
+      }
+    }
+  }
+
+  /** 用最新落库数据广播一本；不传 book 时按 bookUrl 重新读取，删除场景单独发 delete。 */
+  const notifyBook = (req, bookOrUrl) => {
+    try {
+      const url = typeof bookOrUrl === 'string' ? bookOrUrl : String(bookOrUrl?.bookUrl || '')
+      const book = typeof bookOrUrl === 'string' ? store.getBook(url) : store.getBook(url) || bookOrUrl
+      if (!book) return
+      broadcastShelf(req?.userId ?? 1, { type: 'book', book })
+    } catch {
+      /* 推送失败不影响主流程 */
+    }
+  }
+
+  const notifyDeleted = (req, bookUrls) => {
+    const list = (Array.isArray(bookUrls) ? bookUrls : [bookUrls]).map(String).filter(Boolean)
+    if (!list.length) return
+    broadcastShelf(req?.userId ?? 1, { type: 'delete', bookUrls: list })
+  }
+
+  app.get('/reader3/shelfSSE', (req, reply) => {
+    reply.hijack()
+    const res = reply.raw
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    res.write(': connected\n\n')
+    const client = { res, userId: req.userId ?? 1 }
+    shelfClients.add(client)
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n')
+      } catch {
+        clearInterval(heartbeat)
+        shelfClients.delete(client)
+      }
+    }, 25000)
+    heartbeat.unref?.()
+    req.raw.on('close', () => {
+      clearInterval(heartbeat)
+      shelfClients.delete(client)
+    })
+  })
+
   /* -------------------------------------------------------------- book data */
 
   app.post('/reader3/getBookInfo', async (req) => {
@@ -519,7 +589,8 @@ async function primeBook(book) {
       if (cached?.length) {
         const latest = cached.at(-1)?.title || ''
         if (Number(book.totalChapterNum || 0) !== cached.length || (latest && book.latestChapterTitle !== latest)) {
-          store.saveBook({ ...book, totalChapterNum: cached.length, latestChapterTitle: latest })
+          const saved = store.saveBook({ ...book, totalChapterNum: cached.length, latestChapterTitle: latest })
+          notifyBook(req, saved)
         }
         return ok(cached)
       }
@@ -535,7 +606,8 @@ async function primeBook(book) {
     }))
     if (book && list.length) {
       store.saveChapters(book.bookUrl, book.origin, list)
-      store.saveBook({ ...book, totalChapterNum: list.length, latestChapterTitle: list.at(-1)?.title || book.latestChapterTitle || '' })
+      const saved = store.saveBook({ ...book, totalChapterNum: list.length, latestChapterTitle: list.at(-1)?.title || book.latestChapterTitle || '' })
+      notifyBook(req, saved)
     }
     return ok(list)
   })
@@ -1424,7 +1496,8 @@ async function primeBook(book) {
     const { bookUrl, groupId } = req.body || {}
     const book = store.getBook(String(bookUrl ?? ''))
     if (!book) return fail('书籍不存在')
-    store.saveBook({ ...book, group: Number(groupId) || 0 })
+    const saved = store.saveBook({ ...book, group: Number(groupId) || 0 })
+    notifyBook(req, saved)
     return ok('保存成功')
   })
 
@@ -1717,6 +1790,7 @@ async function primeBook(book) {
     const ext = extname(part.filename || '') || '.jpg'
     writeFileSync(join(coversDir, id + ext), await part.toBuffer())
     const saved = store.saveBook({ ...book, customCoverUrl: `/reader3/bookCover/${id}` })
+    notifyBook(req, saved)
     return ok(saved)
   })
 
@@ -1724,7 +1798,9 @@ async function primeBook(book) {
     const bookUrl = String(req.body?.bookUrl ?? '')
     const book = store.getBook(bookUrl)
     if (!book) return fail('书籍不存在')
-    return ok(store.saveBook({ ...book, customCoverUrl: '' }))
+    const saved = store.saveBook({ ...book, customCoverUrl: '' })
+    notifyBook(req, saved)
+    return ok(saved)
   })
 
   /* -------------------------------------------------- chapter update checks */
@@ -1851,7 +1927,9 @@ const cacheKey = (book) => `${book.origin || ''}|${book.bookUrl}`
     const bookUrl = String(req.body?.bookUrl || '')
     const book = store.getBook(bookUrl)
     if (!book) return fail('书籍不存在')
-    return ok(store.saveBook({ ...book, hasUpdate: false, newChapterCount: 0 }))
+    const saved = store.saveBook({ ...book, hasUpdate: false, newChapterCount: 0 })
+    notifyBook(req, saved)
+    return ok(saved)
   })
 
   scheduleShelfRepair({ app, store, dataDir, withRuntime })
