@@ -22,6 +22,14 @@ const SECTIONS = [
 
 const CHANGELOG = [
   {
+    version: '2.0.12',
+    date: '2026-11-30',
+    items: [
+      '「分类角标」并入书架角标设置：可单独开关、选位置，和分组/来源角标一样配置',
+      '同一个角上放多个角标时自动上下排开，不再重叠；分类为空时不显示分类角标',
+    ],
+  },
+  {
     version: '2.0.11',
     date: '2026-11-30',
     items: [
@@ -1199,7 +1207,7 @@ onMounted(load)
             <div class="settings-card-title">书架角标</div>
             <div class="settings-row" style="display: block">
               <div class="settings-row-desc" style="margin-bottom: 8px">
-                可分别设置四个角标的位置和显示方式；显示方式支持常显、触碰显示、隐藏不显示。
+                可分别设置每个角标的位置和显示方式；同一角上有多个角标时会自动上下排开。显示方式支持常显、触碰显示、隐藏不显示。
               </div>
               <div v-for="item in CORNER_ITEMS" :key="item.key" class="corner-setting-row">
                 <div class="settings-row-main">

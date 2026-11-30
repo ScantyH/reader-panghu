@@ -2954,15 +2954,16 @@ button.settings-nav-item { border: 0; background: transparent; font: inherit; te
 .corner-setting-row:first-of-type { border-top: 0; }
 .corner-setting-row select { flex: none; width: 118px; }
 
-.shelf-corner { position: absolute; z-index: 5; height: 26px; box-sizing: border-box; }
-.shelf-corner.corner-tl { top: 6px; left: 6px; right: auto; bottom: auto; }
-.shelf-corner.corner-tr { top: 6px; right: 6px; left: auto; bottom: auto; }
-.shelf-corner.corner-bl { bottom: 6px; left: 6px; top: auto; right: auto; }
-.shelf-corner.corner-br { bottom: 6px; right: 6px; top: auto; left: auto; }
+.shelf-corner { position: absolute; z-index: 5; height: 26px; box-sizing: border-box; --corner-step: 30px; }
+.shelf-corner.corner-tl { top: calc(6px + var(--corner-stack, 0) * var(--corner-step)); left: 6px; right: auto; bottom: auto; }
+.shelf-corner.corner-tr { top: calc(6px + var(--corner-stack, 0) * var(--corner-step)); right: 6px; left: auto; bottom: auto; }
+.shelf-corner.corner-bl { bottom: calc(6px + var(--corner-stack, 0) * var(--corner-step)); left: 6px; top: auto; right: auto; }
+.shelf-corner.corner-br { bottom: calc(6px + var(--corner-stack, 0) * var(--corner-step)); right: 6px; top: auto; left: auto; }
 .corner-badge { display: inline-flex; align-items: center; max-width: calc(100% - 12px); padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #fff; }
 .group-corner { background: rgba(212, 129, 42, 0.92); }
 .source-corner { background: rgba(20, 16, 10, 0.62); }
 .status-corner { background: rgba(225, 75, 65, 0.92); }
+.kind-corner { background: rgba(56, 106, 165, 0.92); }
 .corner-more { width: 26px; height: 26px; min-width: 26px; padding: 0; display: grid; place-items: center; }
 .corner-more svg { width: 15px; height: 15px; margin: 0; }
 
@@ -2982,7 +2983,7 @@ button.settings-nav-item { border: 0; background: transparent; font: inherit; te
 .corner-more { width: 26px !important; height: 26px !important; min-width: 26px !important; border-radius: 50% !important; }
 
 /* 角标尺寸回收到上一版来源角标的大小 */
-.shelf-corner { height: 20px; }
+.shelf-corner { height: 20px; --corner-step: 24px; }
 .corner-badge { height: 20px; padding: 0 6px; font-size: 10.5px; line-height: 20px; }
 .corner-more { width: 20px !important; height: 20px !important; min-width: 20px !important; }
 .corner-more svg { width: 12px; height: 12px; }
@@ -3220,24 +3221,4 @@ body.dp-panel-open { overflow: hidden; }
   color: var(--color-primary);
   font-size: 17px;
   font-weight: 700;
-}
-
-/* 分类角标：书架封面左下角，随保存即时更新 */
-.shelf-kind {
-  position: absolute;
-  left: 6px;
-  bottom: 10px;
-  z-index: 2;
-  max-width: calc(100% - 12px);
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  line-height: 1.6;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.42);
-  backdrop-filter: blur(6px);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  pointer-events: none;
 }

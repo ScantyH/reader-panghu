@@ -426,6 +426,17 @@ function cornerClass(key) {
   return `corner-${slot} corner-mode-${mode}`
 }
 
+/**
+ * 同一个角上出现多个角标时（例如分组角标和分类角标都放左下角），
+ * 按固定顺序从上/下依次排开，避免叠在一起看不清。
+ */
+const CORNER_ORDER = ['group', 'kind', 'source', 'status', 'more']
+function cornerStyle(key) {
+  const slot = shelfCorners[key]
+  const stack = CORNER_ORDER.slice(0, CORNER_ORDER.indexOf(key)).filter((other) => shelfCorners[other] === slot).length
+  return { '--corner-stack': String(stack) }
+}
+
 /** 未读章节数，超过 99 显示 99+ */
 function unreadCount(book) {
   const total = Number(book.totalChapterNum || 0)
@@ -621,22 +632,30 @@ onBeforeUnmount(() => {
             @error="brokenCovers.add(book.bookUrl)"
           />
           <div v-else class="placeholder">{{ book.name }}</div>
-          <span v-if="book.kind" class="shelf-kind">{{ book.kind }}</span>
           <div v-if="progressOf(book)" class="progress"><i :style="{ width: progressOf(book) + '%' }" /></div>
           <span
             v-if="shelfCornerModes.group !== 'hidden'"
             class="shelf-corner corner-badge group-corner"
             :class="cornerClass('group')"
+            :style="cornerStyle('group')"
           >{{ groupName(book) }}</span>
+          <span
+            v-if="shelfCornerModes.kind !== 'hidden' && book.kind"
+            class="shelf-corner corner-badge kind-corner"
+            :class="cornerClass('kind')"
+            :style="cornerStyle('kind')"
+          >{{ book.kind }}</span>
           <span
             v-if="shelfCornerModes.source !== 'hidden'"
             class="shelf-corner corner-badge source-corner"
             :class="cornerClass('source')"
+            :style="cornerStyle('source')"
           >{{ isLocalBook(book) ? '本地导入' : (book.originName || '书源') }}</span>
           <span
             v-if="shelfCornerModes.status !== 'hidden' && (book.hasUpdate || unreadCount(book))"
             class="shelf-corner corner-badge status-corner"
             :class="cornerClass('status')"
+            :style="cornerStyle('status')"
           >
             {{ book.hasUpdate ? `有更新${Number(book.newChapterCount || 0) > 0 ? ` +${book.newChapterCount}` : ''}` : unreadCount(book) }}
           </span>
@@ -644,6 +663,7 @@ onBeforeUnmount(() => {
             v-if="shelfCornerModes.more !== 'hidden'"
             class="card-more shelf-corner corner-more"
             :class="cornerClass('more')"
+            :style="cornerStyle('more')"
             title="更多操作"
             aria-label="更多操作"
             @click.stop="actionBook = book"

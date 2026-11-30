@@ -2,8 +2,8 @@ import { reactive, watch } from 'vue'
 
 const KEY = 'shelfCornerConfig'
 const MODE_KEY = 'shelfCornerDisplayMode'
-const DEFAULT = { group: 'tl', source: 'bl', status: 'tr', more: 'br' }
-const DEFAULT_MODE = { group: 'always', source: 'always', status: 'always', more: 'always' }
+const DEFAULT = { group: 'tl', source: 'bl', status: 'tr', kind: 'bl', more: 'br' }
+const DEFAULT_MODE = { group: 'always', source: 'always', status: 'always', kind: 'always', more: 'always' }
 const SLOTS = ['tl', 'tr', 'bl', 'br']
 const MODES = ['always', 'hover', 'hidden']
 
@@ -54,6 +54,7 @@ export const shelfCornerModes = reactive(loadModes())
 
 export const CORNER_ITEMS = [
   { key: 'group', label: '分组角标', desc: '显示书籍所属分组，未分组显示「未分组」' },
+  { key: 'kind', label: '分类角标', desc: '显示书籍分类；没有分类时自动隐藏。与其它角标同角时自动上下排开' },
   { key: 'source', label: '来源角标', desc: '显示书源或「本地导入」' },
   { key: 'status', label: '更新/未读', desc: '有更新时显示「有更新」，否则显示未读章节数' },
   { key: 'more', label: '更多操作', desc: '右下角三个点菜单' },
@@ -74,10 +75,7 @@ export const CORNER_MODES = [
 
 export function setCorner(key, slot) {
   if (!SLOTS.includes(slot) || !(key in DEFAULT)) return
-  const previous = shelfCorners[key]
-  for (const other of Object.keys(shelfCorners)) {
-    if (other !== key && shelfCorners[other] === slot) shelfCorners[other] = previous
-  }
+  // 允许两个角标放同一个角：书架按固定顺序把它们上下排开，不再互相挤走。
   shelfCorners[key] = slot
 }
 
