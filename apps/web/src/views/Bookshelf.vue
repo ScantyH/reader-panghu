@@ -430,7 +430,7 @@ function cornerClass(key) {
  * 同一个角上出现多个角标时（例如分组角标和分类角标都放左下角），
  * 按固定顺序从上/下依次排开，避免叠在一起看不清。
  */
-const CORNER_ORDER = ['group', 'kind', 'source', 'status', 'more']
+const CORNER_ORDER = ['group', 'source', 'status', 'kind', 'more']
 function cornerStyle(key) {
   const slot = shelfCorners[key]
   const stack = CORNER_ORDER.slice(0, CORNER_ORDER.indexOf(key)).filter((other) => shelfCorners[other] === slot).length

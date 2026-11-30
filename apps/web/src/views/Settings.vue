@@ -22,6 +22,13 @@ const SECTIONS = [
 
 const CHANGELOG = [
   {
+    version: '2.0.13',
+    date: '2026-11-30',
+    items: [
+      '同一个角上堆叠时，来源角标固定在角上，分类角标往上层叠（之前来源被顶高了）',
+    ],
+  },
+  {
     version: '2.0.12',
     date: '2026-11-30',
     items: [
