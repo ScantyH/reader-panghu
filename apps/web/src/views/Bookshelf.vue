@@ -12,7 +12,26 @@ const route = useRoute()
 const router = useRouter()
 const books = ref([])
 const groups = ref([])
-const activeGroup = ref(0)
+/** 记住上次停留的分组：从阅读器点「书架」回来时，还停在你选的那个分组 */
+const GROUP_KEY = 'shelfActiveGroup'
+function readStoredGroup() {
+  try {
+    const raw = localStorage.getItem(GROUP_KEY)
+    if (raw === 'ungrouped') return 'ungrouped'
+    const value = Number(raw)
+    return Number.isFinite(value) && value > 0 ? value : 0
+  } catch {
+    return 0
+  }
+}
+const activeGroup = ref(readStoredGroup())
+watch(activeGroup, (value) => {
+  try {
+    localStorage.setItem(GROUP_KEY, String(value))
+  } catch {
+    /* 无痕模式下写不了，忽略 */
+  }
+})
 const loading = ref(false)
 const editing = ref(null)
 const actionBook = ref(null)
@@ -266,6 +285,15 @@ async function load() {
     const [shelf, groupList] = await Promise.all([api.bookshelf(), api.groups()])
     books.value = shelf
     groups.value = groupList
+    // 上次记住的分组可能被删了：回退到「全部」，避免停在空列表
+    if (activeGroup.value === 'ungrouped') {
+      if (!shelf.some((book) => Number(book.group || 0) === 0)) activeGroup.value = 0
+    } else if (
+      activeGroup.value &&
+      !groupList.some((group) => Number(group.groupId) === Number(activeGroup.value))
+    ) {
+      activeGroup.value = 0
+    }
     void fillMissingChapterCounts(shelf)
   } catch (error) {
     window.__toast?.(error.message)

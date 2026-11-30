@@ -22,6 +22,13 @@ const SECTIONS = [
 
 const CHANGELOG = [
   {
+    version: '2.0.11',
+    date: '2026-11-30',
+    items: [
+      '书架记住上次所在分组：从阅读页点「书架」回来，仍停在原来的分组',
+    ],
+  },
+  {
     version: '2.0.10',
     date: '2026-11-30',
     items: [
