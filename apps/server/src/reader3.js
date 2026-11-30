@@ -1432,6 +1432,10 @@ async function primeBook(book) {
 
   const searchAll = async (keyword, { group, sourceUrl, bundle, limit = 0 } = {}) => {
     const sources = enabledSources().filter((source) => {
+      if (
+        (source._keyRequired || /pyqdGetKey|qdEnsureKey|source\/check|source\/hotfix/i.test(String(source.html || ''))) &&
+        !source._runtime?.key
+      ) return false
       if (sourceUrl) return source.bookSourceUrl === sourceUrl
       if (bundle) return String(source._bundle || '未归类') === bundle
       if (group) return source.bookSourceGroup === group
@@ -1522,7 +1526,7 @@ async function primeBook(book) {
         .filter(Boolean),
     )
     const requestedConcurrency = Number(req.query?.concurrency)
-    const concurrency = Math.min(30, Math.max(1, Number.isFinite(requestedConcurrency) && requestedConcurrency > 0 ? requestedConcurrency : 4))
+    const concurrency = Math.min(30, Math.max(1, Number.isFinite(requestedConcurrency) && requestedConcurrency > 0 ? requestedConcurrency : 8))
     const searchTimeoutMs = Math.max(2000, Number(process.env.SEARCH_TIMEOUT_MS || 8000))
     let closed = false
 
@@ -1545,7 +1549,12 @@ async function primeBook(book) {
       if (!keyword) {
         send(fail('请输入搜索关键词'))
       } else {
-        const sources = enabledSources().filter((source) => {
+        let sources = enabledSources().filter((source) => {
+          if (source.invalid) return false
+          if (
+            (source._keyRequired || /pyqdGetKey|qdEnsureKey|source\/check|source\/hotfix/i.test(String(source.html || ''))) &&
+            !source._runtime?.key
+          ) return false
           if (sourceUrlSet.size) return sourceUrlSet.has(source.bookSourceUrl)
           if (sourceUrl) return source.bookSourceUrl === sourceUrl
           if (bundleSet.size) return bundleSet.has(String(source._bundle || '未归类'))
@@ -1553,6 +1562,25 @@ async function primeBook(book) {
           if (group) return source.bookSourceGroup === group
           return true
         })
+        // 按最近成功/失败排序：好源优先，连续失败源后置。
+        const scoreOf = (source) => {
+          const stats = source._stats || {}
+          const ok = Number(stats.ok || 0)
+          const fail = Number(stats.fail || 0)
+          const lastOk = Number(stats.lastOk || 0)
+          const recent = lastOk ? Math.max(0, 7 * 86400000 - (Date.now() - lastOk)) / 86400000 : 0
+          return ok * 2 - fail * 3 + recent
+        }
+        sources = sources
+          .map((source, index) => ({ source, index }))
+          .sort((a, b) => scoreOf(b.source) - scoreOf(a.source) || a.index - b.index)
+          .map((item) => item.source)
+        // 全量搜索限制候选数量，避免两千多个源把 SSE 拖死；指定批次/书源时搜索全部。
+        if (!sourceUrlSet.size && !sourceUrl && !bundleSet.size && !bundle && !group) {
+          const cap = Math.max(50, Number(process.env.SEARCH_SSE_MAX_SOURCES || 300))
+          sources = sources.slice(0, cap)
+        }
+        const singleSource = sourceUrlSet.size === 1 || Boolean(sourceUrl)
         let cursor = 0
         const worker = async () => {
           while (!closed) {
@@ -1561,13 +1589,24 @@ async function primeBook(book) {
             try {
               const books = await Promise.race([
                 withRuntime(source.bookSourceUrl, (runtime) => runtime.search(keyword, 1)),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('搜索超时')), searchTimeoutMs)),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('搜索超时')), singleSource ? 30000 : searchTimeoutMs)),
               ])
               if (closed) return
               const mapped = (Array.isArray(books) ? books : []).map((book) => toSearchBook(book, source))
               if (mapped.length) send(ok(mapped))
+              const stats = source._stats || {}
+              store.saveSource({
+                ...source,
+                _stats: {
+                  ok: Number(stats.ok || 0) + (mapped.length ? 1 : 0),
+                  fail: Number(stats.fail || 0) + (mapped.length ? 0 : 1),
+                  lastOk: mapped.length ? Date.now() : stats.lastOk || 0,
+                },
+              })
             } catch (error) {
               if (!closed) send(fail(`${source.bookSourceName}: ${error.message}`))
+              const stats = source._stats || {}
+              store.saveSource({ ...source, _stats: { ...stats, fail: Number(stats.fail || 0) + 1 } })
             }
           }
         }
