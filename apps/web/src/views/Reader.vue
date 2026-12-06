@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, getToken, isNativeApp, withImageToken } from '../api.js'
-import parchmentBg from '../assets/paper-parchment-zs.jpg'
+import parchmentBg from '../assets/paper-parchment-tile.jpg'
 import NumberStepper from '../components/NumberStepper.vue'
 
 const props = defineProps({ bookUrl: { type: String, required: true } })
@@ -285,8 +285,14 @@ const filteredChapters = computed(() => {
   if (!query) return chapters.value
   return chapters.value.filter((item) => String(item.title || '').includes(query))
 })
-const PARCHMENT_TEXTURE =
-  'radial-gradient(circle at 18% 10%, rgba(255,255,255,0.45), transparent 46%), radial-gradient(circle at 82% 90%, rgba(150,110,60,0.12), transparent 52%), repeating-linear-gradient(0deg, rgba(120,90,50,0.03) 0 1px, transparent 1px 4px)'
+/**
+ * 纸颗粒：两团柔和光晕 + SVG 细噪点。噪点无方向性——之前用 repeating-linear-gradient
+ * 每 4px 一条横线模拟纸纹，全屏铺开就是规整横纹，已弃用。
+ */
+const PAPER_NOISE =
+  "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0.45 0 0 0 0 0.35 0 0 0 0 0.18 0 0 0 0.06 0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E\")"
+const PARCHMENT_TEXTURE = `radial-gradient(circle at 18% 10%, rgba(255,255,255,0.45), transparent 46%), radial-gradient(circle at 82% 90%, rgba(150,110,60,0.12), transparent 52%), ${PAPER_NOISE}`
+const GRAIN_SIZE = 'auto, auto, 160px 160px'
 const shellStyle = computed(() => {
   const current = theme.value
   const base = {
@@ -302,15 +308,14 @@ const shellStyle = computed(() => {
   }
   if (isDark.value || current.noGrain) return base
   if (current.image) {
-    // 羊皮纸真图只露在两侧桌面（中间被纸面卡片盖住），上层再叠全场纸颗粒
+    // 羊皮纸无缝纹理按原始尺寸平铺在两侧桌面（不放大不裁切，中间被纸面卡片盖住），上层再叠全场纸颗粒
     return {
       ...base,
       backgroundImage: `${PARCHMENT_TEXTURE}, url(${current.image})`,
-      backgroundSize: 'auto, cover',
-      backgroundPosition: 'center, center',
+      backgroundSize: `${GRAIN_SIZE}, 512px 512px`,
     }
   }
-  return { ...base, backgroundImage: PARCHMENT_TEXTURE }
+  return { ...base, backgroundImage: PARCHMENT_TEXTURE, backgroundSize: GRAIN_SIZE }
 })
 const pageStyle = computed(() => ({
   maxWidth: `${prefs.value.pageWidth}px`,
@@ -321,7 +326,7 @@ const pageStyle = computed(() => ({
   // 中间阅读区是独立的「纸面」：主题纸面色 + 自带纹理（宣纸/竹影）或统一纸颗粒
   backgroundColor: theme.value.bg,
   backgroundImage: theme.value.pattern || (isDark.value || theme.value.noGrain ? undefined : PARCHMENT_TEXTURE),
-  backgroundSize: theme.value.pattern ? '10px 10px' : undefined,
+  backgroundSize: theme.value.pattern ? '10px 10px' : GRAIN_SIZE,
 }))
 const bodyStyle = computed(() => ({
   fontSize: `${prefs.value.fontSize}px`,
