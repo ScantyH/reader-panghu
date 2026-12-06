@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import BookDetail from '../components/BookDetail.vue'
-import { api, coverOf, shelfStream } from '../api.js'
+import { api, coverOf, searchStream, shelfStream } from '../api.js'
 import { shelfCorners, shelfCornerModes } from '../use-shelf-corners.js'
 import { sortBooks } from '../use-shelf-sort.js'
 
@@ -242,6 +242,136 @@ const visible = computed(() => {
   // 排序方式来自「设置 → 布局设定」；新章节只显示角标，不参与排序
   return sortBooks(list)
 })
+
+/** 书架搜索顺带搜书源：书架里没有的新书直接列在下方，可点开加入书架。书源范围/并发复用搜书页的设置。 */
+const sourceResults = ref([])
+const sourceSearching = ref(false)
+const sourceQuery = ref('')
+const pickedSource = ref(null)
+let sourceTimer = 0
+let sourceRun = 0
+let sourceController = null
+
+function readSearchBundles() {
+  try {
+    const raw = localStorage.getItem('searchBundles')
+    if (raw === null) return null
+    const value = JSON.parse(raw)
+    return Array.isArray(value) ? value.filter((name) => typeof name === 'string') : null
+  } catch {
+    return null
+  }
+}
+
+function readSearchConcurrency() {
+  try {
+    const value = Number(localStorage.getItem('searchConcurrency'))
+    return [1, 2, 4, 8, 12, 18, 24, 30].includes(value) ? value : 4
+  } catch {
+    return 4
+  }
+}
+
+async function runShelfSourceSearch(query) {
+  let bundles = readSearchBundles()
+  if (bundles === null) {
+    try {
+      bundles = (await api.sourceBundles()).map((bundle) => bundle.name)
+    } catch {
+      bundles = []
+    }
+  }
+  if (!bundles.length) {
+    sourceSearching.value = false
+    return
+  }
+  const run = ++sourceRun
+  sourceController = new AbortController()
+  try {
+    await searchStream(
+      { key: query, bookSourceBundles: bundles, concurrency: readSearchConcurrency() },
+      (incoming) => {
+        if (run !== sourceRun) return
+        const onShelf = new Set(
+          books.value.map((book) => `${String(book.name || '').trim().toLowerCase()}|${String(book.author || '').trim().toLowerCase()}`),
+        )
+        const seen = new Set(sourceResults.value.map((book) => `${book.origin}::${book.bookUrl}`))
+        const fresh = incoming.filter(
+          (book) =>
+            !seen.has(`${book.origin}::${book.bookUrl}`) &&
+            !onShelf.has(`${String(book.name || '').trim().toLowerCase()}|${String(book.author || '').trim().toLowerCase()}`),
+        )
+        if (fresh.length) sourceResults.value = [...sourceResults.value, ...fresh].slice(0, 60)
+      },
+      sourceController.signal,
+    )
+  } catch {
+    /* 连接中断保留已拿到的结果 */
+  } finally {
+    if (run === sourceRun) sourceSearching.value = false
+  }
+}
+
+watch(shelfQuery, (value) => {
+  const query = value.trim()
+  clearTimeout(sourceTimer)
+  sourceRun += 1
+  sourceController?.abort()
+  sourceController = null
+  sourceSearching.value = false
+  sourceResults.value = []
+  sourceQuery.value = ''
+  if (query.length < 2 || props.recentOnly) return
+  sourceQuery.value = query
+  sourceSearching.value = true
+  sourceTimer = setTimeout(() => runShelfSourceSearch(query), 800)
+})
+
+async function pickSource(book) {
+  const key = `${book.origin}::${book.bookUrl}`
+  pickedSource.value = { ...book, group: Number(book.group || 0) }
+  try {
+    const info = await api.bookInfo(book.bookUrl, book.origin)
+    if (!pickedSource.value || `${pickedSource.value.origin}::${pickedSource.value.bookUrl}` !== key) return
+    pickedSource.value = {
+      ...pickedSource.value,
+      ...info,
+      group: pickedSource.value.group || 0,
+      origin: book.origin,
+      originName: book.originName,
+    }
+  } catch {
+    /* 详情失败时仍可用搜索结果里的信息加入书架 */
+  }
+}
+
+async function addPickedToShelf(book) {
+  try {
+    const saved = await api.saveBook(book)
+    try {
+      const chapters = await api.chapterList({
+        bookUrl: saved.bookUrl || book.bookUrl,
+        tocUrl: saved.tocUrl || book.tocUrl,
+        bookSourceUrl: saved.origin || book.origin,
+      })
+      if (chapters.length) {
+        await api.saveBook({
+          ...saved,
+          totalChapterNum: chapters.length,
+          latestChapterTitle: chapters.at(-1)?.title || saved.latestChapterTitle || '',
+        })
+      }
+    } catch {
+      /* 目录暂时取不到时，打开书仍会再取一次 */
+    }
+    pickedSource.value = null
+    sourceResults.value = sourceResults.value.filter((item) => `${item.origin}::${item.bookUrl}` !== `${book.origin}::${book.bookUrl}`)
+    window.__toast?.(`《${book.name}》已加入书架`)
+    await load()
+  } catch (error) {
+    window.__toast?.(error.message)
+  }
+}
 
 const groupOptions = computed(() => {
   const rest = groups.value.filter((group) => Number(group.groupId) !== 0)
@@ -510,6 +640,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateMobile)
   closeShelfStream?.()
+  clearTimeout(sourceTimer)
+  sourceController?.abort()
 })
 </script>
 
@@ -702,7 +834,41 @@ onBeforeUnmount(() => {
       </article>
     </div>
 
+    <!-- 书架搜索顺带搜到的书源新书（书架里还没有的） -->
+    <section v-if="sourceQuery && !recentOnly" class="shelf-source">
+      <div class="shelf-source-head">
+        <h2>书源新书</h2>
+        <span v-if="sourceSearching" class="hint">正在书源中搜索「{{ sourceQuery }}」…</span>
+        <span v-else-if="sourceResults.length" class="hint">找到 {{ sourceResults.length }} 本书架外的新书</span>
+        <span v-else class="hint">书源里暂无「{{ sourceQuery }}」</span>
+        <a @click="router.push({ path: '/search', query: { q: sourceQuery } })">去搜书页看全部 →</a>
+      </div>
+      <div v-if="sourceResults.length" class="shelf-source-grid">
+        <button
+          v-for="book in sourceResults"
+          :key="`${book.origin}::${book.bookUrl}`"
+          class="shelf-source-item"
+          @click="pickSource(book)"
+        >
+          <img
+            v-if="coverOf(book) && !brokenCovers.has(book.bookUrl)"
+            :src="coverOf(book)"
+            :alt="book.name"
+            loading="lazy"
+            @error="brokenCovers.add(book.bookUrl)"
+          />
+          <div v-else class="placeholder">{{ book.name }}</div>
+          <div class="shelf-source-meta">
+            <h3>{{ book.name }}</h3>
+            <p>{{ book.author || '未知作者' }}<template v-if="book.kind"> · {{ book.kind }}</template></p>
+            <p>{{ book.originName || '' }}<template v-if="book.latestChapterTitle"> · {{ book.latestChapterTitle }}</template></p>
+          </div>
+        </button>
+      </div>
+    </section>
+
     <BookDetail v-if="editing" :book="editing" :groups="groups" mode="shelf" @close="editing = null" @save="saveEdited" />
+    <BookDetail v-if="pickedSource" :book="pickedSource" :groups="groups" mode="search" @close="pickedSource = null" @save="addPickedToShelf" />
 
     <!-- 书籍信息 -->
     <div v-if="infoBook" class="sheet-backdrop" @click.self="infoBook = null">

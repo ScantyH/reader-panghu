@@ -2,35 +2,49 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, getToken, isNativeApp, withImageToken } from '../api.js'
-import parchmentBg from '../assets/paper-parchment.jpg'
+import parchmentBg from '../assets/paper-parchment-zs.jpg'
 import NumberStepper from '../components/NumberStepper.vue'
 
 const props = defineProps({ bookUrl: { type: String, required: true } })
 const router = useRouter()
 
+/**
+ * 阅读主题：双层配色（起点网页阅读器同款结构）——bg 是中间阅读区的「纸面」色，
+ * outer 是左右两侧的「桌面」色，同色系深一号；image 只铺在两侧，正文永远在纯色纸面上。
+ * qd* 七个为起点中文网网页阅读器实测色值（2026-12-06 扒取）。
+ */
 const PAPER = {
-  parchment: { name: '羊皮纸', bg: '#e9dfc7', text: '#3b2f24', image: parchmentBg },
-  white: { name: '白纸', bg: '#ffffff', text: '#242424' },
-  green: { name: '浅绿', bg: '#e6f0e2', text: '#2c3a2a' },
-  gray: { name: '灰调', bg: '#ececec', text: '#2b2b2b' },
-  blue: { name: '雾蓝', bg: '#e9f1f7', text: '#24323d' },
-  mint: { name: '薄荷', bg: '#e8f4ef', text: '#244038' },
-  rose: { name: '藕粉', bg: '#f7ebee', text: '#3d2b30' },
-  sand: { name: '沙漠', bg: '#f2eadc', text: '#3a3026' },
+  parchment: { name: '羊皮纸', bg: '#f2ead6', outer: '#d9c69a', text: '#3b2f24', image: parchmentBg },
+  qdDefault: { name: '起点默认', bg: '#f6f1e7', outer: '#ebe5d8', text: '#2e2a24' },
+  qdKraft: { name: '牛皮纸', bg: '#f1e7c6', outer: '#e1d0a3', text: '#302303' },
+  qdGreen: { name: '淡绿色', bg: '#e1ede1', outer: '#cddfcd', text: '#22331f' },
+  qdBlue: { name: '淡蓝色', bg: '#dfecf0', outer: '#ccdade', text: '#22333d' },
+  qdPink: { name: '淡粉色', bg: '#f2e1e1', outer: '#e5c9c9', text: '#3d2323' },
+  qdGray: { name: '灰色', bg: '#dcdcdc', outer: '#cfcfcf', text: '#2b2b2b' },
+  qdBlack: { name: '黑色', bg: '#161819', outer: '#101113', text: '#b2b2b2', noGrain: true },
+  white: { name: '白纸', bg: '#ffffff', outer: '#ecece8', text: '#242424' },
+  green: { name: '浅绿', bg: '#e6f0e2', outer: '#cfe0c9', text: '#2c3a2a' },
+  gray: { name: '灰调', bg: '#ececec', outer: '#d2d2d2', text: '#2b2b2b' },
+  blue: { name: '雾蓝', bg: '#e9f1f7', outer: '#c9d9e6', text: '#24323d' },
+  mint: { name: '薄荷', bg: '#e8f4ef', outer: '#cbe3d8', text: '#244038' },
+  rose: { name: '藕粉', bg: '#f7ebee', outer: '#eacfd6', text: '#3d2b30' },
+  sand: { name: '沙漠', bg: '#f2eadc', outer: '#e0d2b4', text: '#3a3026' },
   paper: {
     name: '宣纸',
     bg: '#f6f1e4',
+    outer: '#e7dec6',
     text: '#352d23',
     pattern: 'radial-gradient(circle at 20% 30%, rgba(120,90,50,0.05) 0 1px, transparent 1px)',
   },
   bamboo: {
     name: '竹影',
     bg: '#eaf1e5',
+    outer: '#cfdfc4',
     text: '#2b3928',
     pattern: 'linear-gradient(135deg, rgba(80,120,70,0.06) 25%, transparent 25%, transparent 75%, rgba(80,120,70,0.06) 75%)',
   },
 }
-const DARK = { name: '夜间', bg: '#121212', text: '#c9c4bb' }
+const DARK = { name: '夜间', bg: '#161819', outer: '#101113', text: '#c9c4bb' }
 const APPEARANCE = [
   { value: 'system', label: '跟随系统' },
   { value: 'light', label: '浅色' },
@@ -277,25 +291,26 @@ const shellStyle = computed(() => {
   const current = theme.value
   const base = {
     color: current.text,
-    background: current.bg,
+    background: current.outer || current.bg,
     '--reader-bg': current.bg,
+    '--reader-sheet': current.bg,
+    '--reader-outer': current.outer || current.bg,
     '--reader-half': `${prefs.value.pageWidth / 2}px`,
     '--reader-page-width': `${prefs.value.pageWidth}px`,
     // 弹层宽度跟随阅读页宽度（整页宽度，不扣页边距）
     '--reader-panel-width': `${readingWidth.value || prefs.value.pageWidth}px`,
   }
-  if (!isDark.value && prefs.value.paper === 'parchment') {
+  if (isDark.value || current.noGrain) return base
+  if (current.image) {
+    // 羊皮纸真图只露在两侧桌面（中间被纸面卡片盖住），上层再叠全场纸颗粒
     return {
       ...base,
-      backgroundImage: `url(${current.image || parchmentBg})`,
-      backgroundSize: 'cover',
-      backgroundPosition: 'center',
+      backgroundImage: `${PARCHMENT_TEXTURE}, url(${current.image})`,
+      backgroundSize: 'auto, cover',
+      backgroundPosition: 'center, center',
     }
   }
-  if (!isDark.value && current.pattern) {
-    return { ...base, backgroundImage: current.pattern, backgroundSize: '10px 10px' }
-  }
-  return base
+  return { ...base, backgroundImage: PARCHMENT_TEXTURE }
 })
 const pageStyle = computed(() => ({
   maxWidth: `${prefs.value.pageWidth}px`,
@@ -303,6 +318,10 @@ const pageStyle = computed(() => ({
   paddingRight: `${prefs.value.pagePadding}px`,
   paddingTop: `${44 + Number(prefs.value.pageTop || 0)}px`,
   paddingBottom: `${90 + Number(prefs.value.pageBottom || 0)}px`,
+  // 中间阅读区是独立的「纸面」：主题纸面色 + 自带纹理（宣纸/竹影）或统一纸颗粒
+  backgroundColor: theme.value.bg,
+  backgroundImage: theme.value.pattern || (isDark.value || theme.value.noGrain ? undefined : PARCHMENT_TEXTURE),
+  backgroundSize: theme.value.pattern ? '10px 10px' : undefined,
 }))
 const bodyStyle = computed(() => ({
   fontSize: `${prefs.value.fontSize}px`,
@@ -1629,7 +1648,7 @@ watch(chapterTitle, () => {
               :key="key"
               class="theme-swatch"
               :class="{ active: prefs.paper === key && !isDark }"
-              :style="{ background: paper.image ? `url(${paper.image}) center/cover` : paper.bg, color: paper.text }"
+              :style="{ background: paper.image ? `url(${paper.image}) center/cover` : `linear-gradient(180deg, ${paper.outer || paper.bg} 0 32%, ${paper.bg} 32% 100%)`, color: paper.text }"
               @click="selectPaper(key)"
             >{{ paper.name }}</button>
           </div>
@@ -2167,6 +2186,12 @@ watch(chapterTitle, () => {
   min-height: 100vh;
   box-sizing: border-box;
   transition: max-width 180ms ease;
+  /* 纸面卡片：圆角 + 细边 + 柔和投影，与两侧桌面分层（背景色/纹理由 pageStyle 内联给） */
+  border: 1px solid rgba(90, 75, 55, 0.12);
+  border-top: 0;
+  border-bottom: 0;
+  border-radius: 18px;
+  box-shadow: 0 10px 34px rgba(60, 45, 30, 0.1);
 }
 
 .reader-dim {
