@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, getToken, isNativeApp, withImageToken } from '../api.js'
-import parchmentBg from '../assets/paper-parchment-tile.jpg'
+import parchmentBg from '../assets/paper-parchment-tile.png'
 import NumberStepper from '../components/NumberStepper.vue'
 
 const props = defineProps({ bookUrl: { type: String, required: true } })
@@ -312,7 +312,7 @@ const shellStyle = computed(() => {
     return {
       ...base,
       backgroundImage: `${PARCHMENT_TEXTURE}, url(${current.image})`,
-      backgroundSize: `${GRAIN_SIZE}, 512px 512px`,
+      backgroundSize: `${GRAIN_SIZE}, 1024px 1024px`,
     }
   }
   return { ...base, backgroundImage: PARCHMENT_TEXTURE, backgroundSize: GRAIN_SIZE }
