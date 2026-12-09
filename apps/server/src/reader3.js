@@ -634,76 +634,72 @@ async function primeBook(book) {
     }
   })
 
-  /** 取某一段的段评面板；由服务端代理评论地址，不把带 key 的地址发给前端 */
-  app.post('/reader3/getParagraphCommentPanel', async (req) => {
-    const book = store.getBook(String(req.body?.bookUrl ?? ''))
-    if (!book) return fail('书籍不存在')
-    const origin = String(req.body?.bookSourceUrl || book.origin || '')
-    const chapters = store.getChapters(book.bookUrl, book.origin)
-
-    const commentUrl = (...values) => {
-      for (const value of values) {
-        const candidate = typeof value === 'string' ? value : value?.Url || value?.url || value?.Src || value?.src
-        if (typeof candidate === 'string' && /^https?:\/\//i.test(candidate)) return candidate
-      }
-      return ''
+  /** 段评评论地址 / 图片 / 映射：单段面板与批量热评共用（原单段路由内联逻辑上移，行为不变） */
+  const commentUrl = (...values) => {
+    for (const value of values) {
+      const candidate = typeof value === 'string' ? value : value?.Url || value?.url || value?.Src || value?.src
+      if (typeof candidate === 'string' && /^https?:\/\//i.test(candidate)) return candidate
     }
-    const commentImages = (item) => {
-      const out = []
-      const add = (value) => {
-        if (!value) return
-        if (Array.isArray(value)) return value.forEach(add)
-        if (typeof value === 'object') {
-          const url = commentUrl(value)
-          if (url) out.push(url)
-          return
-        }
-        const text = String(value)
-        const src = /<img[^>]+src=["']([^"']+)["']/gi
-        let match
-        while ((match = src.exec(text))) out.push(match[1])
-        if (/^https?:\/\//i.test(text)) out.push(text)
+    return ''
+  }
+  const commentImages = (item) => {
+    const out = []
+    const add = (value) => {
+      if (!value) return
+      if (Array.isArray(value)) return value.forEach(add)
+      if (typeof value === 'object') {
+        const url = commentUrl(value)
+        if (url) out.push(url)
+        return
       }
-      add(item.Images)
-      add(item.ImageList)
-      add(item.PicList)
-      add(item.PicUrls)
-      add(item.ImageUrls)
-      add(item.Pictures)
-      add(item.Attachments)
-      add(item.PicUrl)
-      add(item.ImageUrl)
-      add(item.PictureUrl)
-      add(item.Content)
-      return [...new Set(out)].slice(0, 6)
+      const text = String(value)
+      const src = /<img[^>]+src=["']([^"']+)["']/gi
+      let match
+      while ((match = src.exec(text))) out.push(match[1])
+      if (/^https?:\/\//i.test(text)) out.push(text)
     }
-    const mapComment = (item) => {
-      const content = String(item.Content || item.content || '')
-      return {
-        id: String(item.Id || item.id || ''),
-        user: String(item.UserName || item.userName || '书友'),
-        avatar: commentUrl(item.UserHeadIcon, item.HeadIcon, item.Avatar, item.UserAvatar),
-        content: content.replace(/<img[^>]*>/gi, '').trim(),
-        quote: String(item.RefferContent || item.quote || ''),
-        agree: Number(item.AgreeAmount || item.agree || 0),
-        disagree: Number(item.OpposeAmount || item.disagree || 0),
-        ip: String(item.IpLocation || ''),
-        time: Number(item.CreateTime || 0),
-        images: commentImages(item),
-        audio: commentUrl(item.AudioUrl, item.VoiceUrl, item.SoundUrl, item.MediaUrl, item.Audio, item.Voice),
-        audioTime: Number(item.AudioTime || item.AudioDuration || item.VoiceTime || item.SoundTime || 0),
-        floor: Number(item.Floor || 0),
-        replyCount: Number(item.ReviewCount || 0),
-        titles: Array.isArray(item.TitleInfoList)
-          ? item.TitleInfoList.map((title) => String(title.TitleName || '')).filter(Boolean).slice(0, 3)
-          : [],
-      }
+    add(item.Images)
+    add(item.ImageList)
+    add(item.PicList)
+    add(item.PicUrls)
+    add(item.ImageUrls)
+    add(item.Pictures)
+    add(item.Attachments)
+    add(item.PicUrl)
+    add(item.ImageUrl)
+    add(item.PictureUrl)
+    add(item.Content)
+    return [...new Set(out)].slice(0, 6)
+  }
+  const mapComment = (item) => {
+    const content = String(item.Content || item.content || '')
+    return {
+      id: String(item.Id || item.id || ''),
+      user: String(item.UserName || item.userName || '书友'),
+      avatar: commentUrl(item.UserHeadIcon, item.HeadIcon, item.Avatar, item.UserAvatar),
+      content: content.replace(/<img[^>]*>/gi, '').trim(),
+      quote: String(item.RefferContent || item.quote || ''),
+      agree: Number(item.AgreeAmount || item.agree || 0),
+      disagree: Number(item.OpposeAmount || item.disagree || 0),
+      ip: String(item.IpLocation || ''),
+      time: Number(item.CreateTime || 0),
+      images: commentImages(item),
+      audio: commentUrl(item.AudioUrl, item.VoiceUrl, item.SoundUrl, item.MediaUrl, item.Audio, item.Voice),
+      audioTime: Number(item.AudioTime || item.AudioDuration || item.VoiceTime || item.SoundTime || 0),
+      floor: Number(item.Floor || 0),
+      replyCount: Number(item.ReviewCount || 0),
+      titles: Array.isArray(item.TitleInfoList)
+        ? item.TitleInfoList.map((title) => String(title.TitleName || '')).filter(Boolean).slice(0, 3)
+        : [],
     }
-    const target = String(req.body?.chapterUrl || chapters[Number(req.body?.index) || 0]?.url || '')
-    if (!target) return fail('缺少章节地址')
+  }
+  /** 单段段评面板的内部实现：取 markerUrl → 优先书源 qget() 带签名取 /qddp/api →
+   * 直接 fetch → qdPanelHtml() 解析 __QD_BOOT__ 兜底。成功返回
+   * { comments, total, offset, limit, hasMore, panelUrl, counts }（HTML 兜底时还带 html），
+   * 失败返回 { error }，不抛错；调用方按原样 ok()/fail() 返回。 */
+  const fetchParagraphPanel = async ({ book, origin, target, paragraph, offset, limit, tab, sort }) => {
     let markerHost = ''
     try {
-      const paragraph = Number(req.body?.paragraph)
       let markerUrl = dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph))?.url || ''
       if (!markerUrl) {
         const raw = await withRuntime(origin, (runtime) => runtime.content(target))
@@ -713,7 +709,7 @@ async function primeBook(book) {
         cacheDpMarkers(book.bookUrl, target, parsed)
         markerUrl = parsed.find((item) => Number(item.paragraph) === paragraph)?.url || ''
       }
-      if (!markerUrl) return fail('这一段没有段评')
+      if (!markerUrl) return { error: '这一段没有段评' }
       try {
         markerHost = new URL(markerUrl).host
       } catch {
@@ -737,15 +733,12 @@ async function primeBook(book) {
       }
       const apiUrl = new URL(markerUrl)
       apiUrl.pathname = apiUrl.pathname.replace(/\/qddp\/?$/, '/qddp/api')
-      const offset = Math.max(0, Number(req.body?.offset) || 0)
-      const limit = Math.max(1, Math.min(20, Number(req.body?.limit) || 10))
-      const tab = ['all', 'img', 'audio'].includes(String(req.body?.tab)) ? String(req.body.tab) : 'all'
       apiUrl.searchParams.set('tab', tab)
       apiUrl.searchParams.set('pg', String(Math.floor(offset / limit) + 1))
       apiUrl.searchParams.set('pz', String(limit))
       apiUrl.searchParams.set('offset', String(offset))
-      if (req.body?.sort === 'new') apiUrl.searchParams.set('sort', '0')
-      else if (req.body?.sort === 'hot') apiUrl.searchParams.set('sort', '1')
+      if (sort === 'new') apiUrl.searchParams.set('sort', '0')
+      else if (sort === 'hot') apiUrl.searchParams.set('sort', '1')
       // 起点类书源的 /qddp/api 需要 k/did/ts/sign 签名；直接 fetch 会 401。
       // 优先调用书源自己的 qget()，由书源运行时带上密钥、设备指纹、Cookie 和签名。
       let payload = null
@@ -809,22 +802,22 @@ async function primeBook(book) {
               const raw = boot?.page?.Data?.DataList || boot?.page?.data || []
               const total = Number(boot?.counts?.all || boot?.page?.total || raw.length || 0)
               const comments = raw.slice(0, limit).map(mapComment)
-              if (comments.length) return ok({ comments, total, offset: 0, limit, hasMore: false, panelUrl, counts: { all: total, img: 0, audio: 0 } })
+              if (comments.length) return { comments, total, offset: 0, limit, hasMore: false, panelUrl, counts: { all: total, img: 0, audio: 0 } }
             } catch {
               /* 解析失败再退回 HTML */
             }
-            return ok({ html: panelHtml.slice(0, 1024 * 1024), comments: [], total: 0, offset: 0, limit, hasMore: false, panelUrl })
+            return { html: panelHtml.slice(0, 1024 * 1024), comments: [], total: 0, offset: 0, limit, hasMore: false, panelUrl }
           }
         } catch {
           /* ignore */
         }
-        return fail(`段评接口返回 401（${markerHost}）${qgetError ? `：${qgetError}` : ''}`)
+        return { error: `段评接口返回 401（${markerHost}）${qgetError ? `：${qgetError}` : ''}` }
       }
       const data = payload?.Data || payload?.data || {}
       const list = data.DataList || data.data || data.list || []
       const total = Number(data.TotalCount || data.total || list.length)
       const comments = list.slice(0, limit).map(mapComment)
-      return ok({
+      return {
         comments,
         total,
         offset,
@@ -832,10 +825,89 @@ async function primeBook(book) {
         hasMore: offset + comments.length < total,
         panelUrl,
         counts: data.Counts || data.counts || payload.Counts || payload.counts || { all: total, img: 0, audio: 0 },
-      })
+      }
     } catch (error) {
-      return fail(`段评接口请求失败：${error.message}${error.cause?.code ? `（${error.cause.code}）` : ''}${markerHost ? ` ${markerHost}` : ''}`)
+      return { error: `段评接口请求失败：${error.message}${error.cause?.code ? `（${error.cause.code}）` : ''}${markerHost ? ` ${markerHost}` : ''}` }
     }
+  }
+
+  /** 取某一段的段评面板；由服务端代理评论地址，不把带 key 的地址发给前端 */
+  app.post('/reader3/getParagraphCommentPanel', async (req) => {
+    const book = store.getBook(String(req.body?.bookUrl ?? ''))
+    if (!book) return fail('书籍不存在')
+    const origin = String(req.body?.bookSourceUrl || book.origin || '')
+    const chapters = store.getChapters(book.bookUrl, book.origin)
+    const target = String(req.body?.chapterUrl || chapters[Number(req.body?.index) || 0]?.url || '')
+    if (!target) return fail('缺少章节地址')
+    const paragraph = Number(req.body?.paragraph)
+    const offset = Math.max(0, Number(req.body?.offset) || 0)
+    const limit = Math.max(1, Math.min(20, Number(req.body?.limit) || 10))
+    const tab = ['all', 'img', 'audio'].includes(String(req.body?.tab)) ? String(req.body.tab) : 'all'
+    const result = await fetchParagraphPanel({ book, origin, target, paragraph, offset, limit, tab, sort: req.body?.sort })
+    if (result.error) return fail(result.error)
+    return ok(result)
+  })
+
+  /** 整章热评批量：一次返回各段热评首条，供阅读器原子组装当前章，不再每段发一个请求。
+   * 请求体 { bookUrl, index, chapterUrl?, paragraphs: [段号], limit?（默认 1，最大 3）, sort?（默认 hot） }。
+   * marker 先查服务端段评地址缓存，缺失的段只拉一次正文补齐全部 marker，不逐段拉正文；
+   * 各段并行拉取（并发上限 8），单段失败只进 failedParagraphs，不拖垮整批。
+   * discussions 每一项为 { marker: { paragraph, count }, comments }（与 iOS ParagraphDiscussion 同形），
+   * count 取该段面板 total，拿不到填 comments 长度（至少 1）。 */
+  app.post('/reader3/getChapterHotComments', async (req) => {
+    const book = store.getBook(String(req.body?.bookUrl ?? ''))
+    if (!book) return fail('书籍不存在')
+    const origin = String(req.body?.bookSourceUrl || book.origin || '')
+    const chapters = store.getChapters(book.bookUrl, book.origin)
+    const target = String(req.body?.chapterUrl || chapters[Number(req.body?.index) || 0]?.url || '')
+    if (!target) return fail('缺少章节地址')
+    const paragraphs = [...new Set(
+      (Array.isArray(req.body?.paragraphs) ? req.body.paragraphs : [])
+        .map((value) => Number(value))
+        .filter((value) => Number.isFinite(value) && value >= 0),
+    )].sort((a, b) => a - b)
+    if (!paragraphs.length) return fail('缺少段落列表')
+    const limit = Math.max(1, Math.min(3, Number(req.body?.limit) || 1))
+    const sort = req.body?.sort === 'new' ? 'new' : 'hot'
+    let markerByParagraph = new Map(paragraphs.map((paragraph) => [
+      paragraph,
+      dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph))?.url || '',
+    ]))
+    if (paragraphs.some((paragraph) => !markerByParagraph.get(paragraph))) {
+      try {
+        const raw = await withRuntime(origin, (runtime) => runtime.content(target))
+        const parsed = extractDpMarkers(raw, {
+          transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
+        })
+        cacheDpMarkers(book.bookUrl, target, parsed)
+        markerByParagraph = new Map(paragraphs.map((paragraph) => [
+          paragraph,
+          dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph))?.url || '',
+        ]))
+      } catch {
+        /* 正文拉取失败：有缓存地址的段照常拉热评，其余段进 failedParagraphs */
+      }
+    }
+    const discussions = []
+    const failedParagraphs = []
+    const CONCURRENCY = 8
+    for (let start = 0; start < paragraphs.length; start += CONCURRENCY) {
+      const batch = paragraphs.slice(start, start + CONCURRENCY)
+      const results = await Promise.all(batch.map(async (paragraph) => {
+        if (!markerByParagraph.get(paragraph)) return { paragraph, error: '这一段没有段评' }
+        return { paragraph, ...(await fetchParagraphPanel({ book, origin, target, paragraph, offset: 0, limit, tab: 'all', sort })) }
+      }))
+      for (const result of results) {
+        if (result.error) { failedParagraphs.push(result.paragraph); continue }
+        if (result.html && !result.comments?.length) { failedParagraphs.push(result.paragraph); continue }
+        if (!result.comments?.length) continue
+        const count = Math.max(1, Number(result.total) || result.comments.length)
+        discussions.push({ marker: { paragraph: result.paragraph, count }, comments: result.comments })
+      }
+    }
+    discussions.sort((a, b) => a.marker.paragraph - b.marker.paragraph)
+    failedParagraphs.sort((a, b) => a - b)
+    return ok({ discussions, failedParagraphs, totalParagraphs: paragraphs.length })
   })
 
   app.post('/reader3/getCommentReplies', async (req) => {
