@@ -1373,6 +1373,18 @@ async function primeBook(book) {
     return ok({ hasKey: Boolean(key), keyHint: key ? key.slice(-4) : '' })
   })
 
+  /** 2.0.18：按 bookSourceUrl 取一份完整书源的密钥，下发给 App 存本地
+   * （主人 12-10 拍板：后端模式从后端拉书源+密钥存 APP 本地，再按本地模式
+   * 直拉面板/热评；覆盖此前“密钥不下发”旧约束）。只回这一份书源的 key，
+   * 不含书源全文；无密钥时 hasKey=false、key=''。与 fetchParagraphPanel
+   * 拼 panelUrl 取 key 的口径一致（_runtime.key，缺省再看 SOURCE_KEY）。 */
+  app.post('/reader3/getBookSourceKey', async (req) => {
+    const source = store.getSource(String(req.body?.bookSourceUrl ?? ''))
+    if (!source) return fail('书源不存在')
+    const key = String(source._runtime?.key || process.env.SOURCE_KEY || '')
+    return ok({ bookSourceUrl: source.bookSourceUrl, hasKey: Boolean(key), key })
+  })
+
   /** 书源批次的汇总统计：搜索页只需要这些数字，不用把上千个书源发给前端 */
   app.get('/reader3/getSourceBundles', async () => {
     const rows = new Map()
