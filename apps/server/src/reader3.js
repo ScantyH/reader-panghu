@@ -143,7 +143,8 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
   const timeoutMs = Number(options.timeoutMs || process.env.SOURCE_TIMEOUT_MS || 45000)
   const globalRewrites = parseRewrites(process.env.SOURCE_REWRITES)
   const globalKey = process.env.SOURCE_KEY || ''
-  // 段评地址只在服务端短期缓存：前端只拿段落序号/条数，不接触带 key 的地址
+  // 段评地址在服务端短期缓存（供 fetchParagraphPanel 等回退链路用）；前端拿到的
+  // 是不含 key 的原始 marker 地址，带 key 的 panelUrl 只在服务端拼，不下发
   const dpMarkerCache = new Map()
   const dpCacheKey = (bookUrl, chapterUrl, paragraph) => `${bookUrl}|${chapterUrl}|${paragraph}`
   const cacheDpMarkers = (bookUrl, chapterUrl, markers) => {
@@ -612,7 +613,7 @@ async function primeBook(book) {
     return ok(list)
   })
 
-  /** 段评 / 本章说：只返回段落序号和条数，评论地址留在服务端 */
+  /** 段评 / 本章说：返回段落序号、条数和原始 marker 地址（不含 key；key 只在服务端拼 panelUrl 时后加，见 fetchParagraphPanel） */
   app.post('/reader3/getParagraphComments', async (req) => {
     const book = store.getBook(String(req.body?.bookUrl ?? ''))
     if (!book) return fail('书籍不存在')
@@ -626,7 +627,7 @@ async function primeBook(book) {
         transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
       })
       cacheDpMarkers(book.bookUrl, target, parsed)
-      const markers = parsed.map(({ paragraph, count }) => ({ paragraph, count }))
+      const markers = parsed.map(({ paragraph, count, url }) => ({ paragraph, count, url }))
       const cards = extractCards(raw).map(cacheCardImage).filter(Boolean)
       return ok({ markers, cards })
     } catch (error) {
