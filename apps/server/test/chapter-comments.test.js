@@ -17,9 +17,14 @@ import { registerReader3 } from '../src/reader3.js'
 import { hashPassword, registerAuth } from '../src/auth.js'
 import {
   AUTHOR_PARAGRAPH,
+  authorNoteCard,
   extractAuthorNote,
+  extractAuthorNoteDetailed,
   mergeChapterComments,
+  normalizeAuthorNote,
   parseCommentPage,
+  runAuthorNoteSelfCheck,
+  summarizeShape,
   withParagraphId,
 } from '../src/chapter-comments.js'
 
@@ -66,7 +71,7 @@ const AUTHOR_NOTE = {
   Images: ['https://img.example/note.png'],
 }
 
-function mockSourceHtml() {
+function mockSourceHtml({ authorPid = '-10', nestedNote = false } = {}) {
   const marker = (count, paragraphId) =>
     `<img src="dp:${count},{&quot;js&quot;:&quot;showCmt('https://upstream.example/qddp?bookId=111&chapterId=222&paragraphId=${paragraphId}')&quot;}"/>`
   const contentHtml = [
@@ -78,6 +83,9 @@ function mockSourceHtml() {
   return `<html><body><script>
 var CONTENT = ${JSON.stringify(contentHtml)};
 var PANELS = ${JSON.stringify(PANELS)};
+var AUTHOR_PID = ${JSON.stringify(authorPid)};
+var NESTED_NOTE = ${JSON.stringify(nestedNote)};
+if (AUTHOR_PID !== '-10') { PANELS[AUTHOR_PID] = PANELS['-10']; PANELS['-10'] = []; }
 var AUTHOR_NOTE = ${JSON.stringify(AUTHOR_NOTE)};
 function search() { return '[]'; }
 function info() { return '{}'; }
@@ -86,7 +94,7 @@ function content() { return CONTENT; }
 window.qget = function (url) {
   var u = new URL(url);
   if (u.pathname.indexOf('/comments/review') >= 0) {
-    var replies = u.searchParams.get('paragraphId') === '-10'
+    var replies = u.searchParams.get('paragraphId') === AUTHOR_PID
       ? [{ Id: 'R1', UserName: '作者甲', Content: '回复楼中楼', AgreeAmount: 5,
            CreateTime: 1700000200, Floor: 1, IsAuthor: true, ReplyToUserName: '用户G' }]
       : [];
@@ -107,20 +115,21 @@ window.qget = function (url) {
     TotalCount: list.length,
     Counts: { all: list.length, img: 0, audio: 0 }
   };
-  if (pid === '-10') data.AuthorNote = AUTHOR_NOTE;
+  if (pid === AUTHOR_PID) data.AuthorNote = AUTHOR_NOTE;
+  if (NESTED_NOTE && pid === '1') data.Chapter = { WriterSay: { Info: { Html: '<p>嵌套作者说</p>' } } };
   return { statusCode: 200, data: JSON.stringify({ Data: data }) };
 };
 </script></body></html>`
 }
 
-async function buildApp({ withPasswordUser = false } = {}) {
+async function buildApp({ withPasswordUser = false, ...mockOptions } = {}) {
   const dir = tempDir()
   const store = openDatabase(join(dir, 'reader.db'))
   const origin = 'https://source.example'
   store.saveSource({
     bookSourceName: 'mock起点源',
     bookSourceUrl: origin,
-    html: mockSourceHtml(),
+    html: mockSourceHtml(mockOptions),
     enabled: true,
   })
   store.saveBook({
@@ -277,5 +286,142 @@ test('新接口书籍不存在时 fail，不回恒空成功', async () => {
   } finally {
     await app.close()
     store.db.close()
+  }
+})
+
+test('多路兜底: 嵌套字段/数组/JSON字符串/标记对象/空字段跳过', () => {
+  const nested = extractAuthorNoteDetailed({
+    payload: { Data: { Chapter: { WriterSay: { Info: { Html: '<p>嵌套正文</p>' } } } } },
+  })
+  assert.equal(nested.note.text, '嵌套正文')
+  assert.equal(nested.source, 'panel-field')
+  assert.equal(nested.path, 'payload.Data.Chapter.WriterSay')
+
+  const boot = extractAuthorNoteDetailed({
+    boot: { page: { Data: { AuthorNote: ['第一段', { Content: '第二段', Images: [{ Url: 'https://img.example/a.png' }] }] } } },
+  })
+  assert.equal(boot.note.text, '第一段\n第二段')
+  assert.deepEqual(boot.note.images, ['https://img.example/a.png'])
+
+  const jsonString = extractAuthorNoteDetailed({
+    data: { AuthorNote: JSON.stringify({ Content: 'JSON正文', CreateTime: 1700000000000 }) },
+  })
+  assert.equal(jsonString.note.text, 'JSON正文')
+  assert.equal(jsonString.note.time, 1700000000)
+
+  const flagged = extractAuthorNoteDetailed({
+    data: { Note: { IsAuthorNote: true, Content: '标记正文', UserName: '作者甲' } },
+  })
+  assert.equal(flagged.note.text, '标记正文')
+  assert.equal(flagged.source, 'panel-flag')
+
+  // 空的明确字段不挡后面有值的；诊断记下空字段路径
+  const skipped = extractAuthorNoteDetailed({
+    data: { AuthorNote: { Content: '' }, Chapter: { AuthorSay: '后面的正文' } },
+  })
+  assert.equal(skipped.note.text, '后面的正文')
+  assert.deepEqual(skipped.attempts[0].emptyFields, ['data.AuthorNote'])
+})
+
+test('多路兜底: 普通评论不冒充作者说，形状摘要脱敏', () => {
+  const miss = extractAuthorNoteDetailed({
+    data: {
+      DataList: [{ Content: '普通评论', AuthorNote: '不该被捞' }],
+      TotalCount: 1,
+      sign: 'SECRET-SIGN-VALUE',
+      k: 'SECRET-KEY-VALUE',
+    },
+  })
+  assert.equal(miss.note, null)
+  assert.equal(miss.attempts[0].ok, false)
+  const shapeText = JSON.stringify(miss.shape)
+  assert.ok(!shapeText.includes('SECRET'), shapeText)
+  assert.ok(!shapeText.includes('普通评论'), shapeText)
+  assert.ok(shapeText.includes('DataList'))
+  assert.equal(miss.shape.data.fields.TotalCount.value, 1)
+  assert.equal(miss.shape.data.fields.sign.type, 'redacted')
+
+  const shape = summarizeShape({ Content: '正文内容', list: [{ Id: '1' }] })
+  assert.deepEqual(shape.fields.Content, { type: 'string', length: 4 })
+  assert.deepEqual(shape.fields.list.itemKeys, ['Id'])
+})
+
+test('图片卡 alt 变体 + normalize 嵌套包装 + 自检全路通过', () => {
+  assert.ok(authorNoteCard([{ alt: '作者感言', src: 'https://img.example/x.png' }]))
+  assert.ok(authorNoteCard([{ alt: '', title: '章末感言', src: 'https://img.example/x.png' }]))
+  assert.equal(authorNoteCard([{ alt: '神评论', src: 'https://img.example/x.png' }]), null)
+  assert.equal(normalizeAuthorNote({ Data: { Detail: { Body: '包装正文' } } }).text, '包装正文')
+  assert.equal(normalizeAuthorNote({ Content: '', Images: [] }), null)
+
+  const check = runAuthorNoteSelfCheck()
+  assert.equal(check.ok, true, JSON.stringify(check.routes))
+  assert.deepEqual(check.paragraphIds, [-10, -11])
+})
+
+test('getAuthorNoteComments: -10 空时兜底 -11，段号随之 -12', async () => {
+  const { app, store } = await buildApp({ authorPid: '-11' })
+  try {
+    const res = await post(app, '/reader3/getAuthorNoteComments', {
+      bookUrl: 'https://source.example/book/111', index: 0, page: 1, pageSize: 20,
+    })
+    assert.equal(res.body.isSuccess, true)
+    assert.equal(res.body.data.paragraphId, -11)
+    assert.equal(res.body.data.paragraph, -12)
+    assert.deepEqual(res.body.data.comments.map((c) => c.id), ['G', 'H'])
+    assert.deepEqual(res.body.data.comments.map((c) => c.paragraph), [-12, -12])
+    assert.equal(res.body.data.authorNote.text, '作者的话：今天两更。')
+    assert.equal(res.body.data.authorNoteSource, 'panel-field')
+  } finally {
+    await app.close()
+    store.db.close()
+  }
+})
+
+test('getChapterComments: 只增 authorNote/authorNoteSource（嵌套面板字段）', async () => {
+  const { app, store } = await buildApp({ nestedNote: true })
+  try {
+    const res = await post(app, '/reader3/getChapterComments', {
+      bookUrl: 'https://source.example/book/111', index: 0, page: 1, pageSize: 2,
+    })
+    assert.equal(res.body.isSuccess, true)
+    assert.equal(res.body.data.authorNote.text, '嵌套作者说')
+    assert.equal(res.body.data.authorNoteSource, 'panel-field')
+    assert.equal(res.body.data.total, 6)
+  } finally {
+    await app.close()
+    store.db.close()
+  }
+})
+
+test('selfCheckAuthorNote: 合成自检 + 最近脱敏诊断，鉴权 NEED_LOGIN', async () => {
+  const { app, store } = await buildApp()
+  try {
+    await post(app, '/reader3/getAuthorNoteComments', {
+      bookUrl: 'https://source.example/book/111', index: 0, page: 1, pageSize: 1,
+    })
+    const res = await post(app, '/reader3/selfCheckAuthorNote', {})
+    assert.equal(res.body.isSuccess, true)
+    assert.equal(res.body.data.ok, true)
+    assert.ok(res.body.data.routes.every((item) => item.ok))
+    assert.ok(res.body.data.recent.length >= 1)
+    const latest = res.body.data.recent[0]
+    assert.equal(latest.endpoint, 'getAuthorNoteComments')
+    assert.equal(latest.ok, true)
+    assert.equal(latest.source, 'panel-field')
+    assert.deepEqual(latest.paragraphIdsTried, [-10])
+    assert.ok(!JSON.stringify(latest).includes('作者的话'), '诊断不带正文')
+  } finally {
+    await app.close()
+    store.db.close()
+  }
+
+  const locked = await buildApp({ withPasswordUser: true })
+  try {
+    const res = await post(locked.app, '/reader3/selfCheckAuthorNote', {})
+    assert.equal(res.status, 401)
+    assert.equal(res.body.errorMsg, 'NEED_LOGIN')
+  } finally {
+    await locked.app.close()
+    locked.store.db.close()
   }
 })
