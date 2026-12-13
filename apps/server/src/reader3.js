@@ -27,10 +27,12 @@ import { scheduleShelfRepair, reparseBookToc } from './shelf-repair.js'
 import {
   AUTHOR_PARAGRAPH,
   AUTHOR_PARAGRAPH_ID,
+  AUTHOR_PARAGRAPH_IDS,
   authorNoteCard,
-  extractAuthorNote,
+  extractAuthorNoteDetailed,
   mergeChapterComments,
   parseCommentPage,
+  runAuthorNoteSelfCheck,
   withParagraphId,
 } from './chapter-comments.js'
 
@@ -147,6 +149,19 @@ function buildEpubFile(book, chapters) {
 }
 
 export function registerReader3(app, { store, dataDir, options = {} }) {
+  // 作者说提取诊断（脱敏：只留路/字段路径/形状摘要/host，不留正文与签名）：
+  // 最近 20 条供 /reader3/selfCheckAuthorNote 查看，发布后真书源命中哪一路一眼可查。
+  const authorNoteDiags = []
+  const logAuthorNoteDiag = (diag) => {
+    const { note: _noteBody, ...safeDiag } = diag || {}
+    const entry = { at: new Date().toISOString(), event: 'author-note-extract', ...safeDiag }
+    authorNoteDiags.push(entry)
+    if (authorNoteDiags.length > 20) authorNoteDiags.shift()
+    const line = `[author-note] ${JSON.stringify(entry)}`
+    if (entry.ok || entry.level === 'info') app.log.info(line)
+    else app.log.warn(line)
+    return entry
+  }
   const coversDir = join(dataDir, 'covers')
   mkdirSync(coversDir, { recursive: true })
   const timeoutMs = Number(options.timeoutMs || process.env.SOURCE_TIMEOUT_MS || 45000)
@@ -846,15 +861,16 @@ async function primeBook(book) {
               const raw = boot?.page?.Data?.DataList || boot?.page?.data || []
               const total = Number(boot?.counts?.all || boot?.page?.total || raw.length || 0)
               const comments = raw.slice(0, limit).map(mapComment)
-              const authorNote = includeAuthorNote
-                ? extractAuthorNote({ boot, data: boot?.page?.Data, fallbackUser: book.author || '' })
+              const detailed = includeAuthorNote
+                ? extractAuthorNoteDetailed({ boot, data: boot?.page?.Data, fallbackUser: book.author || '' })
                 : null
+              const authorNote = detailed?.note || null
               if (comments.length || authorNote) {
                 return {
                   comments, total, offset: 0, limit, hasMore: false, panelUrl,
                   counts: { all: total, img: 0, audio: 0 },
                   ...(includeMeta ? { panelSource: 'boot' } : {}),
-                  ...(includeAuthorNote ? { authorNote } : {}),
+                  ...(includeAuthorNote ? { authorNote, authorNoteDiag: detailed } : {}),
                 }
               }
             } catch {
@@ -863,15 +879,25 @@ async function primeBook(book) {
             return {
               html: panelHtml.slice(0, 1024 * 1024), comments: [], total: 0, offset: 0, limit, hasMore: false, panelUrl,
               ...(includeMeta ? { panelSource: 'html' } : {}),
-              ...(includeAuthorNote ? { authorNote: null } : {}),
+              ...(includeAuthorNote
+                ? { authorNote: null, authorNoteDiag: { note: null, source: null, path: null, attempts: [{ route: 'panel-boot', ok: false, reason: 'html-only-no-parsed-boot' }], shape: { htmlLength: panelHtml.length } } }
+                : {}),
             }
           }
         } catch {
           /* ignore */
         }
-        return { error: `段评接口返回 401（${markerHost}）${qgetError ? `：${qgetError}` : ''}` }
+        return {
+          error: `段评接口返回 401（${markerHost}）${qgetError ? `：${qgetError}` : ''}`,
+          ...(includeAuthorNote
+            ? { authorNoteDiag: { note: null, source: null, path: null, attempts: [{ route: 'panel-api', ok: false, reason: qgetError ? 'qget-failed' : 'api-and-boot-unavailable' }], shape: null } }
+            : {}),
+        }
       }
       const data = payload?.Data || payload?.data || {}
+      const detailed = includeAuthorNote
+        ? extractAuthorNoteDetailed({ data, payload, fallbackUser: book.author || '' })
+        : null
       const list = data.DataList || data.data || data.list || []
       const total = Number(data.TotalCount || data.total || list.length)
       const comments = list.slice(0, limit).map(mapComment)
@@ -884,9 +910,7 @@ async function primeBook(book) {
         panelUrl,
         counts: data.Counts || data.counts || payload.Counts || payload.counts || { all: total, img: 0, audio: 0 },
         ...(includeMeta ? { panelSource: 'api' } : {}),
-        ...(includeAuthorNote
-          ? { authorNote: extractAuthorNote({ data, payload, fallbackUser: book.author || '' }) }
-          : {}),
+        ...(includeAuthorNote ? { authorNote: detailed.note, authorNoteDiag: detailed } : {}),
       }
     } catch (error) {
       return { error: `段评接口请求失败：${error.message}${error.cause?.code ? `（${error.cause.code}）` : ''}${markerHost ? ` ${markerHost}` : ''}` }
@@ -983,6 +1007,14 @@ async function primeBook(book) {
     cacheDpMarkers(book.bookUrl, target, markers)
     return { markers, cards: extractCards(raw) }
   }
+  /** 图片卡路：alt/title 明说作者说的卡 → 作者说（图经代理）；无图不回空壳。 */
+  const authorNoteFromCard = (book, cards) => {
+    const card = authorNoteCard(cards)
+    if (!card) return null
+    const proxied = cacheCardImage(card)
+    if (!proxied?.src) return null
+    return { text: '', time: 0, timeText: '', images: [proxied.src], user: book.author || '', avatar: '' }
+  }
   const commentChapterOf = (req) => {
     const book = store.getBook(String(req.body?.bookUrl ?? ''))
     if (!book) return { error: '书籍不存在' }
@@ -1008,17 +1040,20 @@ async function primeBook(book) {
     if (error) return fail(error)
     const { page, pageSize, sort, tab } = parseCommentPage(req.body || {})
     let markers
+    let cards
     try {
-      ;({ markers } = await resolveChapterCommentBase({ book, origin, target }))
+      ;({ markers, cards } = await resolveChapterCommentBase({ book, origin, target }))
     } catch (err) {
       return fail(err.message)
     }
     const usable = markers.filter((marker) => marker.url)
     if (!usable.length) {
+      const cardNote = authorNoteFromCard(book, cards)
       return ok({
         comments: [], total: 0, page, pageSize, offset: (page - 1) * pageSize, limit: pageSize,
         hasMore: false, isEnd: true, cursor: null,
         counts: { all: 0, img: 0, audio: 0 }, failedParagraphs: [], totalParagraphs: 0, sort, tab,
+        authorNote: cardNote, authorNoteSource: cardNote ? 'image-card' : null,
       })
     }
     // 全局第 page 页最坏情况全来自同一段：每段需取前 page*pageSize 条
@@ -1026,6 +1061,8 @@ async function primeBook(book) {
     const needed = page * pageSize
     const groups = []
     const failedParagraphs = []
+    let panelAuthorNote = null
+    let panelAuthorNoteDiag = null
     let total = 0
     const counts = { all: 0, img: 0, audio: 0 }
     const CONCURRENCY = 8
@@ -1044,9 +1081,15 @@ async function primeBook(book) {
           const result = await fetchCommentPanel({
             book, origin, target, paragraph, offset, limit, tab,
             sort: sort === 'default' ? undefined : sort,
-            explicitMarkerUrl: marker.url, includeMeta: true,
+            explicitMarkerUrl: marker.url, includeMeta: true, includeAuthorNote: true,
           })
           if (result.error || (result.html && !result.comments?.length)) { failed = true; break }
+          if (!panelAuthorNote && result.authorNote) {
+            panelAuthorNote = result.authorNote
+            panelAuthorNoteDiag = result.authorNoteDiag || null
+          } else if (!panelAuthorNoteDiag && result.authorNoteDiag) {
+            panelAuthorNoteDiag = result.authorNoteDiag
+          }
           panelTotal = Math.max(panelTotal, Number(result.total) || 0)
           if (!panelCounts && result.counts) panelCounts = result.counts
           comments.push(...(result.comments || []).map((comment) => ({ ...comment, paragraph })))
@@ -1071,6 +1114,28 @@ async function primeBook(book) {
     }
     failedParagraphs.sort((a, b) => a - b)
     const merged = mergeChapterComments(groups, { page, pageSize, sort, total })
+    const cardNote = panelAuthorNote ? null : authorNoteFromCard(book, cards)
+    const authorNote = panelAuthorNote || cardNote
+    const authorNoteSource = panelAuthorNote
+      ? panelAuthorNoteDiag?.source || 'panel-field'
+      : cardNote
+        ? 'image-card'
+        : null
+    logAuthorNoteDiag({
+      endpoint: 'getChapterComments',
+      level: 'info', // 本章说无作者说是常态：info 留痕定位，不刷 warn
+      ok: Boolean(authorNote),
+      source: authorNoteSource,
+      path: panelAuthorNoteDiag?.path || null,
+      attempts: [
+        ...(panelAuthorNoteDiag?.attempts || []),
+        { route: 'image-card', ok: Boolean(cardNote) },
+      ],
+      shape: authorNote ? undefined : panelAuthorNoteDiag?.shape || null,
+      comments: merged.comments.length,
+      total: merged.total,
+      failedParagraphs,
+    })
     return ok({
       ...merged,
       counts: { ...counts, all: Math.max(counts.all, merged.total) },
@@ -1078,19 +1143,23 @@ async function primeBook(book) {
       totalParagraphs: usable.length,
       sort,
       tab,
+      authorNote,
+      authorNoteSource,
     })
   })
 
-  /** 2.0.19 作者说 + 作者说评论独立分页：评论走起点系特殊段
-   * paragraphId=-10（后端段号 -11），复用面板通道（qget 签名 → 直连 →
-   * __QD_BOOT__）；作者说正文取面板 payload/boot 的明确字段，其次正文里
-   * alt 明说「作者说」的图片卡（源内生成图卡，文本不在正文里），都没有
-   * 则 authorNote=null 如实返回，不拿普通评论冒充。
+  /** 2.0.19 作者说 + 作者说评论独立分页；真书源兜底（未验证字段时）：
+   * 评论走起点系特殊段 paragraphId=-10（后端段号 -11），-10 无评论/
+   * 无正文/面板失败时再试 -11（段号 -12），命中才用、都不命中回 -10
+   * 的结果或错误；作者说正文多路提取（面板明确字段深搜/标记对象 →
+   * 正文 alt 明说作者说的图片卡），都没有则 authorNote=null 如实返回，
+   * 不拿普通评论冒充。每次结果写结构化 [author-note] 日志（脱敏形状
+   * 摘要，见 chapter-comments.js），自检端点可看最近诊断。
    * 请求 { bookUrl, index, chapterUrl?, bookSourceUrl?, page=1,
    * pageSize=20（≤20，兼容 limit/offset）, sort=hot|new|default, tab }。
-   * 返回 ChapterCommentsPage 同形 + { authorNote, paragraph:-11,
-   * paragraphId:-10, sort, tab }；每条 comment 带 paragraph=-11，
-   * 楼中楼走 getCommentReplies(paragraph=-11, rootReviewId)。
+   * 返回 ChapterCommentsPage 同形 + { authorNote, authorNoteSource,
+   * paragraph, paragraphId, sort, tab }（只增字段）；每条 comment 带
+   * paragraph，楼中楼走 getCommentReplies(paragraph, rootReviewId)。
    * 上游面板失败（401 等）按面板口径 fail，不回恒空成功。 */
   app.post('/reader3/getAuthorNoteComments', async (req) => {
     const { book, origin, target, error } = commentChapterOf(req)
@@ -1103,45 +1172,119 @@ async function primeBook(book) {
     } catch (err) {
       return fail(err.message)
     }
-    const card = authorNoteCard(cards)
-    const cardNote = () => {
-      if (!card) return null
-      const proxied = cacheCardImage(card)
-      return {
-        text: '', time: 0, timeText: '',
-        images: proxied?.src ? [proxied.src] : [],
-        user: book.author || '', avatar: '',
-      }
+    let cardNoteCache
+    const cardNoteOf = () => {
+      if (cardNoteCache === undefined) cardNoteCache = authorNoteFromCard(book, cards)
+      return cardNoteCache
     }
     const base = markers.find((marker) => marker.url)
     if (!base) {
-      const authorNote = cardNote()
-      if (!authorNote) return fail('这一章没有段评，无法定位作者说')
+      logAuthorNoteDiag({
+        endpoint: 'getAuthorNoteComments', ok: Boolean(cardNoteOf()),
+        source: cardNoteOf() ? 'image-card' : null, paragraphIdsTried: [],
+        attempts: [{ route: 'image-card', ok: Boolean(cardNoteOf()) }],
+        reason: 'no-marker-in-chapter',
+      })
+      if (!cardNoteOf()) return fail('这一章没有段评，无法定位作者说')
       return ok({
         comments: [], total: 0, page, pageSize, offset, limit: pageSize,
         hasMore: false, isEnd: true, cursor: null,
-        authorNote, paragraph: AUTHOR_PARAGRAPH, paragraphId: AUTHOR_PARAGRAPH_ID, sort, tab,
+        authorNote: cardNoteOf(), authorNoteSource: 'image-card',
+        paragraph: AUTHOR_PARAGRAPH, paragraphId: AUTHOR_PARAGRAPH_ID, sort, tab,
       })
     }
-    let markerUrl
+    let markerHost = ''
     try {
-      markerUrl = withParagraphId(base.url, AUTHOR_PARAGRAPH_ID)
+      markerHost = new URL(base.url).host
     } catch {
       return fail('段评地址无效，无法定位作者说')
     }
-    const result = await fetchCommentPanel({
-      book, origin, target, paragraph: AUTHOR_PARAGRAPH, offset, limit: pageSize, tab,
-      sort: sort === 'default' ? undefined : sort,
-      explicitMarkerUrl: markerUrl, includeMeta: true, includeAuthorNote: true,
-    })
-    if (result.error) return fail(result.error)
-    if (result.html && !result.comments?.length && !result.authorNote) {
-      return fail('作者说评论面板只有网页，未解析出评论')
+    const attempts = []
+    const paragraphIdsTried = []
+    let chosen = null
+    let firstFailure = null
+    for (const paragraphId of AUTHOR_PARAGRAPH_IDS) {
+      paragraphIdsTried.push(paragraphId)
+      const result = await fetchCommentPanel({
+        book, origin, target, paragraph: paragraphId - 1, offset, limit: pageSize, tab,
+        sort: sort === 'default' ? undefined : sort,
+        explicitMarkerUrl: withParagraphId(base.url, paragraphId),
+        includeMeta: true, includeAuthorNote: true,
+      })
+      const htmlOnly = Boolean(result.html && !result.comments?.length && !result.authorNote)
+      const empty = !result.error && !htmlOnly && !result.comments?.length &&
+        !result.authorNote && !(Number(result.total) > 0)
+      attempts.push({
+        route: `paragraph:${paragraphId}`,
+        ok: !result.error && !htmlOnly && !empty,
+        panelSource: result.panelSource || null,
+        comments: result.comments?.length || 0,
+        total: Number(result.total) || 0,
+        ...(result.error ? { reason: 'panel-error' } : htmlOnly ? { reason: 'html-only' } : empty ? { reason: 'empty' } : {}),
+        panelAttempts: result.authorNoteDiag?.attempts || [],
+      })
+      if (result.error || htmlOnly) {
+        if (!firstFailure) {
+          firstFailure = {
+            error: result.error || '作者说评论面板只有网页，未解析出评论',
+            diag: result.authorNoteDiag || null,
+          }
+        }
+        continue
+      }
+      if (empty) {
+        // 全空时保留 -10 口径；只有 -11 真有内容才切过去
+        if (!chosen) chosen = { result, paragraphId }
+        if (paragraphId !== AUTHOR_PARAGRAPH_IDS[AUTHOR_PARAGRAPH_IDS.length - 1]) continue
+        break
+      }
+      chosen = { result, paragraphId }
+      break
     }
-    const comments = (result.comments || []).map((comment) => ({ ...comment, paragraph: AUTHOR_PARAGRAPH }))
+    if (!chosen) {
+      logAuthorNoteDiag({
+        endpoint: 'getAuthorNoteComments', ok: Boolean(cardNoteOf()),
+        source: cardNoteOf() ? 'image-card' : null, host: markerHost,
+        paragraphIdsTried, attempts,
+        shape: firstFailure?.diag?.shape || null,
+        reason: 'all-paragraph-panels-failed',
+      })
+      if (cardNoteOf()) {
+        return ok({
+          comments: [], total: 0, page, pageSize, offset, limit: pageSize,
+          hasMore: false, isEnd: true, cursor: null,
+          authorNote: cardNoteOf(), authorNoteSource: 'image-card',
+          paragraph: AUTHOR_PARAGRAPH, paragraphId: AUTHOR_PARAGRAPH_ID, sort, tab,
+        })
+      }
+      return fail(firstFailure?.error || '作者说评论加载失败')
+    }
+    const { result, paragraphId } = chosen
+    const paragraph = paragraphId - 1
+    const comments = (result.comments || []).map((comment) => ({ ...comment, paragraph }))
     const total = Math.max(Number(result.total) || 0, offset + comments.length)
     // boot 兜底只有首屏：hasMore 如实 false，total 仍为上游总数
     const hasMore = result.panelSource === 'api' ? offset + comments.length < total : false
+    const authorNote = result.authorNote || cardNoteOf()
+    const authorNoteSource = result.authorNote
+      ? result.authorNoteDiag?.source || 'panel-field'
+      : cardNoteOf()
+        ? 'image-card'
+        : null
+    logAuthorNoteDiag({
+      endpoint: 'getAuthorNoteComments',
+      ok: Boolean(authorNote),
+      source: authorNoteSource,
+      path: result.authorNoteDiag?.path || null,
+      host: markerHost,
+      panelSource: result.panelSource || null,
+      paragraphIdsTried,
+      paragraphId,
+      attempts: [...attempts, { route: 'image-card', ok: Boolean(cardNoteOf()) }],
+      shape: authorNote ? undefined : result.authorNoteDiag?.shape || null,
+      comments: comments.length,
+      total,
+    })
     return ok({
       comments,
       total,
@@ -1153,13 +1296,24 @@ async function primeBook(book) {
       isEnd: !hasMore,
       cursor: null,
       counts: result.counts || { all: total, img: 0, audio: 0 },
-      authorNote: result.authorNote || cardNote(),
-      paragraph: AUTHOR_PARAGRAPH,
-      paragraphId: AUTHOR_PARAGRAPH_ID,
+      authorNote,
+      authorNoteSource,
+      paragraph,
+      paragraphId,
       sort,
       tab,
     })
   })
+
+  /** 作者说提取自检（发布后真书源验证入口）：合成样本跑全部提取路 +
+   * 最近真实请求的脱敏诊断。鉴权同其它 /reader3（NEED_LOGIN），
+   * 不返回正文/密钥/签名。GET/POST 均可。 */
+  const selfCheckAuthorNote = async () => ok({
+    ...runAuthorNoteSelfCheck(),
+    recent: [...authorNoteDiags].reverse(),
+  })
+  app.get('/reader3/selfCheckAuthorNote', selfCheckAuthorNote)
+  app.post('/reader3/selfCheckAuthorNote', selfCheckAuthorNote)
 
   app.post('/reader3/getCommentReplies', async (req) => {
     const book = store.getBook(String(req.body?.bookUrl ?? ''))
@@ -2262,6 +2416,10 @@ const cacheKey = (book) => `${book.origin || ''}|${book.bookUrl}`
 
   scheduleShelfRepair({ app, store, dataDir, withRuntime })
   app.log.info(`[reader3] registered · sources=${store.listSources().length} books=${store.listBooks().length}`)
+  const authorNoteCheck = runAuthorNoteSelfCheck()
+  app.log[authorNoteCheck.ok ? 'info' : 'warn'](
+    `[author-note] selfcheck ok=${authorNoteCheck.ok} routes=${authorNoteCheck.routes.map((item) => `${item.route}:${item.ok ? 'ok' : 'FAIL'}`).join(',')} paragraphIds=${authorNoteCheck.paragraphIds.join(',')} endpoint=/reader3/selfCheckAuthorNote`,
+  )
 }
 
 function parseRewrites(raw) {
