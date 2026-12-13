@@ -24,6 +24,15 @@ import { resolveCoverUrl } from './cover-url.js'
 import { cleanIntro, cleanText } from './text.js'
 import { bookQuotaError, permissionsFor, sourceQuotaError } from './user-perms.js'
 import { scheduleShelfRepair, reparseBookToc } from './shelf-repair.js'
+import {
+  AUTHOR_PARAGRAPH,
+  AUTHOR_PARAGRAPH_ID,
+  authorNoteCard,
+  extractAuthorNote,
+  mergeChapterComments,
+  parseCommentPage,
+  withParagraphId,
+} from './chapter-comments.js'
 
 const ok = (data) => ({ isSuccess: true, errorMsg: '', data })
 const fail = (errorMsg, data = null) => ({ isSuccess: false, errorMsg, data })
@@ -672,8 +681,31 @@ async function primeBook(book) {
     add(item.Content)
     return [...new Set(out)].slice(0, 6)
   }
+  const mapReply = (item) => ({
+    id: String(item.Id || item.id || ''),
+    user: String(item.UserName || item.userName || '书友'),
+    avatar: commentUrl(item.UserHeadIcon, item.HeadIcon, item.Avatar, item.UserAvatar),
+    content: String(item.Content || item.content || '').replace(/<img[^>]*>/gi, '').trim(),
+    quote: String(item.RefferContent || item.quote || ''),
+    agree: Number(item.AgreeAmount || item.agree || 0),
+    time: Number(item.CreateTime || item.time || 0),
+    floor: Number(item.Floor || item.floor || 0),
+    titles: Array.isArray(item.TitleInfoList)
+      ? item.TitleInfoList.map((title) => String(title.TitleName || '')).filter(Boolean).slice(0, 3)
+      : [],
+    // 2.0.19 只增字段（iOS DpReply 同形）：上游没给就 false/''，不猜
+    isAuthor: Boolean(item.IsAuthor ?? item.isAuthor ?? item.AuthorFlag ?? item.authorFlag ?? false),
+    replyTo: String(item.ReplyToUserName || item.ReplyTo || item.replyTo || item.replyToUser || ''),
+    timeText: String(item.CreateTimeText || item.TimeText || item.timeText || ''),
+    location: String(item.Location || item.location || item.IpLocation || ''),
+    ip: String(item.IpLocation || item.ip || ''),
+    images: commentImages(item),
+    audio: commentUrl(item.AudioUrl, item.VoiceUrl, item.SoundUrl, item.MediaUrl, item.Audio, item.Voice),
+    audioTime: Number(item.AudioTime || item.AudioDuration || item.VoiceTime || item.SoundTime || 0),
+  })
   const mapComment = (item) => {
     const content = String(item.Content || item.content || '')
+    const nested = item.ReviewList || item.Replies || item.replies || item.Children || item.children
     return {
       id: String(item.Id || item.id || ''),
       user: String(item.UserName || item.userName || '书友'),
@@ -688,20 +720,31 @@ async function primeBook(book) {
       audio: commentUrl(item.AudioUrl, item.VoiceUrl, item.SoundUrl, item.MediaUrl, item.Audio, item.Voice),
       audioTime: Number(item.AudioTime || item.AudioDuration || item.VoiceTime || item.SoundTime || 0),
       floor: Number(item.Floor || 0),
-      replyCount: Number(item.ReviewCount || 0),
+      replyCount: Number(item.ReviewCount || item.replyCount || 0),
       titles: Array.isArray(item.TitleInfoList)
         ? item.TitleInfoList.map((title) => String(title.TitleName || '')).filter(Boolean).slice(0, 3)
         : [],
+      // 2.0.19 只增字段（iOS DpComment 同形）：作者标记/回复对象/时间文字/
+      // 地区/内嵌楼中楼，上游面板给了才有，没给 false/''/[] 不造假
+      isAuthor: Boolean(item.IsAuthor ?? item.isAuthor ?? item.AuthorFlag ?? item.authorFlag ?? false),
+      replyTo: String(item.ReplyToUserName || item.ReplyTo || item.replyTo || item.replyToUser || ''),
+      timeText: String(item.CreateTimeText || item.TimeText || item.timeText || ''),
+      location: String(item.Location || item.location || item.IpLocation || ''),
+      replies: Array.isArray(nested) ? nested.slice(0, 20).map(mapReply) : [],
     }
   }
   /** 单段段评面板的内部实现：取 markerUrl → 优先书源 qget() 带签名取 /qddp/api →
    * 直接 fetch → qdPanelHtml() 解析 __QD_BOOT__ 兜底。成功返回
    * { comments, total, offset, limit, hasMore, panelUrl, counts }（HTML 兜底时还带 html），
-   * 失败返回 { error }，不抛错；调用方按原样 ok()/fail() 返回。 */
-  const fetchParagraphPanel = async ({ book, origin, target, paragraph, offset, limit, tab, sort }) => {
+   * 失败返回 { error }，不抛错；调用方按原样 ok()/fail() 返回。
+   * 2.0.19：explicitMarkerUrl 供作者说（paragraphId=-10）复用同一通道；
+   * includeMeta 时多回 panelSource（api/boot/html），includeAuthorNote 时
+   * 多回 authorNote（上游 payload/boot 明确字段提取，无则 null）。
+   * 两者默认关，现有面板/热评响应形状不变。 */
+  const fetchCommentPanel = async ({ book, origin, target, paragraph, offset, limit, tab, sort, explicitMarkerUrl = '', includeMeta = false, includeAuthorNote = false }) => {
     let markerHost = ''
     try {
-      let markerUrl = dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph))?.url || ''
+      let markerUrl = explicitMarkerUrl || dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph))?.url || ''
       if (!markerUrl) {
         const raw = await withRuntime(origin, (runtime) => runtime.content(target))
         const parsed = extractDpMarkers(raw, {
@@ -803,11 +846,25 @@ async function primeBook(book) {
               const raw = boot?.page?.Data?.DataList || boot?.page?.data || []
               const total = Number(boot?.counts?.all || boot?.page?.total || raw.length || 0)
               const comments = raw.slice(0, limit).map(mapComment)
-              if (comments.length) return { comments, total, offset: 0, limit, hasMore: false, panelUrl, counts: { all: total, img: 0, audio: 0 } }
+              const authorNote = includeAuthorNote
+                ? extractAuthorNote({ boot, data: boot?.page?.Data, fallbackUser: book.author || '' })
+                : null
+              if (comments.length || authorNote) {
+                return {
+                  comments, total, offset: 0, limit, hasMore: false, panelUrl,
+                  counts: { all: total, img: 0, audio: 0 },
+                  ...(includeMeta ? { panelSource: 'boot' } : {}),
+                  ...(includeAuthorNote ? { authorNote } : {}),
+                }
+              }
             } catch {
               /* 解析失败再退回 HTML */
             }
-            return { html: panelHtml.slice(0, 1024 * 1024), comments: [], total: 0, offset: 0, limit, hasMore: false, panelUrl }
+            return {
+              html: panelHtml.slice(0, 1024 * 1024), comments: [], total: 0, offset: 0, limit, hasMore: false, panelUrl,
+              ...(includeMeta ? { panelSource: 'html' } : {}),
+              ...(includeAuthorNote ? { authorNote: null } : {}),
+            }
           }
         } catch {
           /* ignore */
@@ -826,11 +883,17 @@ async function primeBook(book) {
         hasMore: offset + comments.length < total,
         panelUrl,
         counts: data.Counts || data.counts || payload.Counts || payload.counts || { all: total, img: 0, audio: 0 },
+        ...(includeMeta ? { panelSource: 'api' } : {}),
+        ...(includeAuthorNote
+          ? { authorNote: extractAuthorNote({ data, payload, fallbackUser: book.author || '' }) }
+          : {}),
       }
     } catch (error) {
       return { error: `段评接口请求失败：${error.message}${error.cause?.code ? `（${error.cause.code}）` : ''}${markerHost ? ` ${markerHost}` : ''}` }
     }
   }
+
+  const fetchParagraphPanel = (args) => fetchCommentPanel(args)
 
   /** 取某一段的段评面板；由服务端代理评论地址，不把带 key 的地址发给前端 */
   app.post('/reader3/getParagraphCommentPanel', async (req) => {
@@ -911,6 +974,193 @@ async function primeBook(book) {
     return ok({ discussions, failedParagraphs, totalParagraphs: paragraphs.length })
   })
 
+  /** 2.0.19 本章说/作者说共用：拉一次正文解析全部 marker 与卡片（同 getParagraphComments 口径）。 */
+  const resolveChapterCommentBase = async ({ book, origin, target }) => {
+    const raw = await withRuntime(origin, (runtime) => runtime.content(target))
+    const markers = extractDpMarkers(raw, {
+      transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
+    })
+    cacheDpMarkers(book.bookUrl, target, markers)
+    return { markers, cards: extractCards(raw) }
+  }
+  const commentChapterOf = (req) => {
+    const book = store.getBook(String(req.body?.bookUrl ?? ''))
+    if (!book) return { error: '书籍不存在' }
+    const origin = String(req.body?.bookSourceUrl || book.origin || '')
+    const chapters = store.getChapters(book.bookUrl, book.origin)
+    const target = String(req.body?.chapterUrl || (chapters || [])[Number(req.body?.index) || 0]?.url || '')
+    if (!target) return { error: '缺少章节地址' }
+    return { book, origin, target }
+  }
+
+  /** 2.0.19 本章说独立分页：上游无整章接口（见 chapter-comments.js 证据），
+   * 服务端逐段走面板通道（qget 签名 → 直连 → __QD_BOOT__）合并真分页，
+   * 一次请求替代客户端逐段拆分。请求 { bookUrl, index, chapterUrl?,
+   * bookSourceUrl?, page=1, pageSize=20（≤20，兼容 limit/offset）, sort=hot|new|default, tab }。
+   * 返回与 iOS ChapterCommentsPage 同形 { comments, total, page, hasMore,
+   * isEnd, cursor }，另加 pageSize/offset/limit/counts/failedParagraphs/
+   * totalParagraphs/sort/tab；每条 comment 带 paragraph（楼中楼入参）。
+   * total 为各段 marker 条数与面板 total 取大汇总（tab 非 all 时只汇总面板
+   * total）；单段失败进 failedParagraphs 不拖垮整页，hasMore 仍按 total，
+   * 客户端不得把有失败段的页当定稿。鉴权同其它 /reader3 接口（NEED_LOGIN）。 */
+  app.post('/reader3/getChapterComments', async (req) => {
+    const { book, origin, target, error } = commentChapterOf(req)
+    if (error) return fail(error)
+    const { page, pageSize, sort, tab } = parseCommentPage(req.body || {})
+    let markers
+    try {
+      ;({ markers } = await resolveChapterCommentBase({ book, origin, target }))
+    } catch (err) {
+      return fail(err.message)
+    }
+    const usable = markers.filter((marker) => marker.url)
+    if (!usable.length) {
+      return ok({
+        comments: [], total: 0, page, pageSize, offset: (page - 1) * pageSize, limit: pageSize,
+        hasMore: false, isEnd: true, cursor: null,
+        counts: { all: 0, img: 0, audio: 0 }, failedParagraphs: [], totalParagraphs: 0, sort, tab,
+      })
+    }
+    // 全局第 page 页最坏情况全来自同一段：每段需取前 page*pageSize 条
+    // （面板单次 ≤20，逐段分片续拉；boot/html 兜底只有首屏，取一次即停）。
+    const needed = page * pageSize
+    const groups = []
+    const failedParagraphs = []
+    let total = 0
+    const counts = { all: 0, img: 0, audio: 0 }
+    const CONCURRENCY = 8
+    for (let start = 0; start < usable.length; start += CONCURRENCY) {
+      const batch = usable.slice(start, start + CONCURRENCY)
+      const results = await Promise.all(batch.map(async (marker) => {
+        const paragraph = Number(marker.paragraph)
+        const want = Math.min(needed, Number(marker.count) > 0 ? Number(marker.count) : needed)
+        const comments = []
+        let panelTotal = 0
+        let panelCounts = null
+        let failed = false
+        let offset = 0
+        while (offset < want) {
+          const limit = Math.min(20, want - offset)
+          const result = await fetchCommentPanel({
+            book, origin, target, paragraph, offset, limit, tab,
+            sort: sort === 'default' ? undefined : sort,
+            explicitMarkerUrl: marker.url, includeMeta: true,
+          })
+          if (result.error || (result.html && !result.comments?.length)) { failed = true; break }
+          panelTotal = Math.max(panelTotal, Number(result.total) || 0)
+          if (!panelCounts && result.counts) panelCounts = result.counts
+          comments.push(...(result.comments || []).map((comment) => ({ ...comment, paragraph })))
+          offset += (result.comments || []).length
+          if (!result.comments?.length || !result.hasMore) break
+          if (result.panelSource !== 'api') break
+        }
+        return { paragraph, markerCount: Number(marker.count) || 0, comments, panelTotal, panelCounts, failed }
+      }))
+      for (const result of results) {
+        if (result.failed) failedParagraphs.push(result.paragraph)
+        groups.push({ paragraph: result.paragraph, comments: result.comments })
+        total += tab === 'all'
+          ? Math.max(result.markerCount, result.panelTotal)
+          : result.panelTotal
+        if (result.panelCounts) {
+          counts.all += Number(result.panelCounts.all ?? result.panelCounts.All ?? 0) || 0
+          counts.img += Number(result.panelCounts.img ?? result.panelCounts.Img ?? 0) || 0
+          counts.audio += Number(result.panelCounts.audio ?? result.panelCounts.Audio ?? 0) || 0
+        }
+      }
+    }
+    failedParagraphs.sort((a, b) => a - b)
+    const merged = mergeChapterComments(groups, { page, pageSize, sort, total })
+    return ok({
+      ...merged,
+      counts: { ...counts, all: Math.max(counts.all, merged.total) },
+      failedParagraphs,
+      totalParagraphs: usable.length,
+      sort,
+      tab,
+    })
+  })
+
+  /** 2.0.19 作者说 + 作者说评论独立分页：评论走起点系特殊段
+   * paragraphId=-10（后端段号 -11），复用面板通道（qget 签名 → 直连 →
+   * __QD_BOOT__）；作者说正文取面板 payload/boot 的明确字段，其次正文里
+   * alt 明说「作者说」的图片卡（源内生成图卡，文本不在正文里），都没有
+   * 则 authorNote=null 如实返回，不拿普通评论冒充。
+   * 请求 { bookUrl, index, chapterUrl?, bookSourceUrl?, page=1,
+   * pageSize=20（≤20，兼容 limit/offset）, sort=hot|new|default, tab }。
+   * 返回 ChapterCommentsPage 同形 + { authorNote, paragraph:-11,
+   * paragraphId:-10, sort, tab }；每条 comment 带 paragraph=-11，
+   * 楼中楼走 getCommentReplies(paragraph=-11, rootReviewId)。
+   * 上游面板失败（401 等）按面板口径 fail，不回恒空成功。 */
+  app.post('/reader3/getAuthorNoteComments', async (req) => {
+    const { book, origin, target, error } = commentChapterOf(req)
+    if (error) return fail(error)
+    const { page, pageSize, offset, sort, tab } = parseCommentPage(req.body || {})
+    let markers
+    let cards
+    try {
+      ;({ markers, cards } = await resolveChapterCommentBase({ book, origin, target }))
+    } catch (err) {
+      return fail(err.message)
+    }
+    const card = authorNoteCard(cards)
+    const cardNote = () => {
+      if (!card) return null
+      const proxied = cacheCardImage(card)
+      return {
+        text: '', time: 0, timeText: '',
+        images: proxied?.src ? [proxied.src] : [],
+        user: book.author || '', avatar: '',
+      }
+    }
+    const base = markers.find((marker) => marker.url)
+    if (!base) {
+      const authorNote = cardNote()
+      if (!authorNote) return fail('这一章没有段评，无法定位作者说')
+      return ok({
+        comments: [], total: 0, page, pageSize, offset, limit: pageSize,
+        hasMore: false, isEnd: true, cursor: null,
+        authorNote, paragraph: AUTHOR_PARAGRAPH, paragraphId: AUTHOR_PARAGRAPH_ID, sort, tab,
+      })
+    }
+    let markerUrl
+    try {
+      markerUrl = withParagraphId(base.url, AUTHOR_PARAGRAPH_ID)
+    } catch {
+      return fail('段评地址无效，无法定位作者说')
+    }
+    const result = await fetchCommentPanel({
+      book, origin, target, paragraph: AUTHOR_PARAGRAPH, offset, limit: pageSize, tab,
+      sort: sort === 'default' ? undefined : sort,
+      explicitMarkerUrl: markerUrl, includeMeta: true, includeAuthorNote: true,
+    })
+    if (result.error) return fail(result.error)
+    if (result.html && !result.comments?.length && !result.authorNote) {
+      return fail('作者说评论面板只有网页，未解析出评论')
+    }
+    const comments = (result.comments || []).map((comment) => ({ ...comment, paragraph: AUTHOR_PARAGRAPH }))
+    const total = Math.max(Number(result.total) || 0, offset + comments.length)
+    // boot 兜底只有首屏：hasMore 如实 false，total 仍为上游总数
+    const hasMore = result.panelSource === 'api' ? offset + comments.length < total : false
+    return ok({
+      comments,
+      total,
+      page,
+      pageSize,
+      offset,
+      limit: pageSize,
+      hasMore,
+      isEnd: !hasMore,
+      cursor: null,
+      counts: result.counts || { all: total, img: 0, audio: 0 },
+      authorNote: result.authorNote || cardNote(),
+      paragraph: AUTHOR_PARAGRAPH,
+      paragraphId: AUTHOR_PARAGRAPH_ID,
+      sort,
+      tab,
+    })
+  })
+
   app.post('/reader3/getCommentReplies', async (req) => {
     const book = store.getBook(String(req.body?.bookUrl ?? ''))
     if (!book) return fail('书籍不存在')
@@ -926,6 +1176,9 @@ async function primeBook(book) {
         const parsed = extractDpMarkers(raw, { transform: (text) => applyReplaceRules(text, store.listReplaceRules()) })
         cacheDpMarkers(book.bookUrl, target, parsed)
         markerUrl = parsed.find((item) => Number(item.paragraph) === paragraph)?.url || ''
+        // 2.0.19：作者说段号 -11（paragraphId=-10）正文里没有对应 marker，
+        // 任取一段 marker 只借 bookId/chapterId/origin 拼 review 地址
+        if (!markerUrl && paragraph < -1) markerUrl = parsed.find((item) => item.url)?.url || ''
       }
       if (!markerUrl) return fail('这一段没有段评')
       const page = new URL(markerUrl)
@@ -946,17 +1199,7 @@ async function primeBook(book) {
       const data = payload?.Data || payload?.data || {}
       const list = data.DataList || data.data || []
       const total = Number(data.TotalCount || data.total || list.length)
-      const replies = list.map((item) => ({
-        id: String(item.Id || item.id || ''),
-        user: String(item.UserName || '书友'),
-        avatar: String(item.UserHeadIcon || item.HeadIcon || ''),
-        content: String(item.Content || ''),
-        quote: String(item.RefferContent || ''),
-        agree: Number(item.AgreeAmount || 0),
-        time: Number(item.CreateTime || 0),
-        floor: Number(item.Floor || 0),
-        titles: Array.isArray(item.TitleInfoList) ? item.TitleInfoList.map((title) => String(title.TitleName || '')).filter(Boolean).slice(0, 2) : [],
-      }))
+      const replies = list.map(mapReply)
       return ok({ replies, total, hasMore: Number(req.body?.page || 1) * Number(req.body?.limit || 6) < total })
     } catch (error) {
       return fail(`回复加载失败：${error.message}`)
