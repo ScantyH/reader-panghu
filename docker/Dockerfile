@@ -43,4 +43,10 @@ RUN mkdir -p /app/data/sources /app/data/covers /app/data/books
 VOLUME ["/app/data"]
 EXPOSE 18080
 
+# 健康检查走应用自己的 /api/health（免登录探活）；用镜像里现成的 node，
+# 不依赖 curl/wget。进程假死但不退出时 Docker 能标 unhealthy，
+# restart 策略和 Watchtower 更新判断都有依据。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||18080)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
 CMD ["node", "apps/server/src/index.js"]

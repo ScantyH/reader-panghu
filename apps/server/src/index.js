@@ -38,6 +38,11 @@ const WEB_DIST = process.env.WEB_ROOT || join(repoRoot, 'apps', 'web', 'dist')
 const PORT = Number(process.env.PORT || 18080)
 const HOST = process.env.HOST || '0.0.0.0'
 const SOURCE_TIMEOUT_MS = Number(process.env.SOURCE_TIMEOUT_MS || 45000)
+// 版本唯一来源是根 package.json；健康检查带上它，部署后能直接核对落地版本。
+const APP_VERSION = (() => {
+  try { return JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')).version || 'unknown' }
+  catch { return 'unknown' }
+})()
 
 mkdirSync(DATA_DIR, { recursive: true })
 mkdirSync(SOURCES_SEED_DIR, { recursive: true })
@@ -194,6 +199,8 @@ registerReadingExtras(app, { store, dataDir: DATA_DIR })
 
 app.get('/api/health', async () => ({
   ok: true,
+  version: APP_VERSION,
+  webUi: existsSync(WEB_DIST),
   sources: store.listSources().length,
   webviewSources: executableSources().length,
   books: store.listBooks().length,
@@ -300,8 +307,9 @@ if (existsSync(WEB_DIST)) {
 
 // RSS 定时刷新：默认 30 分钟一次，0 关闭
 const rssIntervalMinutes = Number(process.env.RSS_REFRESH_MINUTES ?? 30)
+let rssTimer = null
 if (rssIntervalMinutes > 0) {
-  const timer = setInterval(async () => {
+  rssTimer = setInterval(async () => {
     try {
       const result = await app.readerPanghuRefreshRss()
       if (result.refreshed || result.failed.length) {
@@ -311,8 +319,35 @@ if (rssIntervalMinutes > 0) {
       app.log.warn(`[rss] 定时刷新失败: ${error.message}`)
     }
   }, rssIntervalMinutes * 60 * 1000)
-  timer.unref?.()
+  rssTimer.unref?.()
 }
+
+// 优雅停机：Watchtower 更新/手动重建发 SIGTERM 时，先停 RSS 定时器再关
+// Fastify（等在途请求收尾），10 秒关不完就强制退出，避免容器被直接杀
+// 切断 SSE 长连接与在途写入。compose 的 stop_grace_period 与此配套。
+let shuttingDown = false
+async function shutdown(signal) {
+  if (shuttingDown) return
+  shuttingDown = true
+  console.log(`[shutdown] ${signal} received, closing...`)
+  if (rssTimer) clearInterval(rssTimer)
+  const force = setTimeout(() => {
+    console.error('[shutdown] close timed out after 10s, forcing exit')
+    process.exit(1)
+  }, 10000)
+  try {
+    await app.close()
+    clearTimeout(force)
+    console.log('[shutdown] closed cleanly')
+    process.exit(0)
+  } catch (error) {
+    clearTimeout(force)
+    console.error(`[shutdown] close failed: ${error.message}`)
+    process.exit(1)
+  }
+}
+process.once('SIGTERM', () => void shutdown('SIGTERM'))
+process.once('SIGINT', () => void shutdown('SIGINT'))
 
 await app.listen({ port: PORT, host: HOST })
 console.log(`reader-panghu listening on http://${HOST}:${PORT}`)

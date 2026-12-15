@@ -10,7 +10,13 @@ permissions:
   packages: write
 
 jobs:
+  # 发布门禁：测试/版本/部署静态检查全过才允许构建推送镜像，
+  # 避免未经测试的提交打成 latest 直达 NAS。
+  test:
+    uses: ./.github/workflows/ci.yml
+
   publish:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

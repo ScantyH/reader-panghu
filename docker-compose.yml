@@ -1,15 +1,20 @@
-# 胖虎阅读 默认部署配置
+# 胖虎阅读 生产部署配置（与 NAS 实际部署口径一致）
 #
 # 镜像不含任何用户数据；所有账号、书源、书籍、阅读设置都保存在
 # 下方 volumes 挂载的宿主机数据目录里。请改成你自己的目录。
 #
 #   docker compose up -d
 #
+# 本文件是生产口径：GHCR latest 镜像 + Watchtower 自动更新（每 5 分钟，
+# 只更新带 watchtower.enable 标签的容器）。本地构建调试用 docker/compose.yml，
+# 那份不带 Watchtower，避免本地镜像被自动更新冲掉。不想自动更新的，
+# 删掉 watchtower 服务和 reader-panghu 的 labels 即可。
 services:
   reader-panghu:
     image: ghcr.io/scantyh/reader-panghu:latest
-    container_name: reader-panghu
+    container_name: Reader-PH
     restart: unless-stopped
+    stop_grace_period: 30s
     ports:
       - "18080:18080"
     environment:
@@ -25,3 +30,35 @@ services:
       # 必须挂载！容器里的 /app/data 删除后所有用户数据都会丢失。
       # 例如：- /volume1/docker/reader-panghu:/app/data
       - ./data:/app/data
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||18080)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: Watchtower-Reader
+    restart: unless-stopped
+    environment:
+      # 只更新带 com.centurylinklabs.watchtower.enable=true 标签的容器，
+      # 每 300 秒检查一次，更新后清理旧镜像，避免 NAS 磁盘被旧镜像吃满。
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_POLL_INTERVAL: "300"
+      WATCHTOWER_CLEANUP: "true"
+      TZ: Asia/Shanghai
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

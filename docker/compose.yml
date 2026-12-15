@@ -1,3 +1,8 @@
+# 本地构建调试用 compose，与根目录 docker-compose.yml（生产/NAS 口径）的区别：
+# - 这里本地 build 镜像（reader-panghu:local），生产用 GHCR latest；
+# - 这里用命名卷 reader-data，生产用宿主机 ./data 绑定挂载；
+# - 这里没有 Watchtower：本地镜像不该被自动更新冲掉。
+# 其余口径（端口、环境变量、健康检查、日志轮转、停机宽限）与生产保持一致。
 services:
   reader-panghu:
     build:
@@ -6,16 +11,29 @@ services:
     image: reader-panghu:local
     container_name: reader-panghu
     restart: unless-stopped
+    stop_grace_period: 30s
     ports:
       - '18080:18080'
     environment:
       PORT: '18080'
+      DATA_DIR: /app/data
       # 公网地址：生成阅读3 书源时用它做 base，留空则按请求 Host 推断
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       SOURCE_TIMEOUT_MS: '45000'
       LOG_LEVEL: info
     volumes:
       - reader-data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||18080)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   reader-data:

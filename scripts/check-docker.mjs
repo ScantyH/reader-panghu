@@ -59,6 +59,39 @@ check('.dockerignore excludes node_modules', /node_modules/.test(dockerignore) |
 check('.dockerignore excludes data/', /^data\/?$/m.test(dockerignore), dockerignore ? 'present' : 'missing')
 check('.dockerignore excludes web dist', /dist/.test(dockerignore), dockerignore ? 'present' : 'missing')
 
+
+// 6. deployment stability: healthcheck, log rotation, watchtower, CI gate
+const rootCompose = readFileSync('docker-compose.yml', 'utf8')
+check('Dockerfile HEALTHCHECK hits /api/health',
+  /HEALTHCHECK/.test(dockerfile) && dockerfile.includes('/api/health'))
+for (const [name, text] of [['root compose', rootCompose], ['docker/compose.yml', compose]]) {
+  check(`${name} has healthcheck`, /healthcheck:/.test(text) && text.includes('/api/health'))
+  check(`${name} rotates logs (max-size/max-file)`,
+    /max-size:/.test(text) && /max-file:/.test(text))
+  check(`${name} sets DATA_DIR=/app/data`, /DATA_DIR:\s*\/app\/data/.test(text))
+  check(`${name} has stop grace period`, /stop_grace_period:/.test(text))
+}
+// production compose must match the NAS deployment: Reader-PH + Watchtower sidecar
+check('root compose container is Reader-PH', rootCompose.includes('container_name: Reader-PH'))
+check('root compose has watchtower service', /watchtower:/.test(rootCompose)
+  && rootCompose.includes('container_name: Watchtower-Reader'))
+check('reader carries watchtower enable label',
+  rootCompose.includes('com.centurylinklabs.watchtower.enable=true'))
+check('watchtower is label-scoped, 300s poll, cleans old images',
+  rootCompose.includes('WATCHTOWER_LABEL_ENABLE')
+  && rootCompose.includes('WATCHTOWER_POLL_INTERVAL: "300"')
+  && rootCompose.includes('WATCHTOWER_CLEANUP'))
+check('local compose has no watchtower (local image must not auto-update)',
+  !/watchtower:/.test(compose))
+// release pipeline must run tests before publishing
+const ciWorkflow = existsSync('.github/workflows/ci.yml')
+  ? readFileSync('.github/workflows/ci.yml', 'utf8') : ''
+check('CI workflow runs unit tests', ciWorkflow.includes('pnpm test'))
+check('CI workflow checks version consistency', ciWorkflow.includes('check-versions'))
+const publishWorkflow = readFileSync('.github/workflows/docker-publish.yml', 'utf8')
+check('docker publish is gated on CI', /needs:\s*test/.test(publishWorkflow)
+  && publishWorkflow.includes('./.github/workflows/ci.yml'))
+
 let failed = 0
 for (const item of checks) {
   if (!item.ok) failed += 1

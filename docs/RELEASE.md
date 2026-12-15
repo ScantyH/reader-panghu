@@ -1,46 +1,46 @@
-# 发布规则（自 v0.9.1 起）
+# 发布规则
 
-每次改动完成并通过验证后，**不再等用户要求**，按下面流程自动发布：
+发版由主人决定。改动进 main 不等于发版：未发版时版本号不擅自改，
+关于页更新日志的待发布条目 date 写「未发布」；决定发版时再按下面流程走。
 
-1. **递增版本号**：同步修改以下文件的 `version`：
-   - `package.json`
-   - `apps/web/package.json`
-   - `apps/server/package.json`
-   - `packages/legado-source/package.json`
-   - `packages/source-runtime/package.json`
+## 版本号
 
-   **版本号规则（自 2.0.0 起）**：
-   - `2.0.0 → 2.0.1 → … → 2.0.9`
-   - 尾数满 10 进位：下一次是 `2.1.0 → 2.1.1 → … → 2.1.9 → 2.2.0`
-   - 不再使用 `2.0.10` 这种补丁位；个位到 9 后直接进到下一个次版本 `.0`
+- 版本唯一来源是根 `package.json`，以下五处 `version` 必须完全一致：
+  - `package.json`
+  - `apps/web/package.json`
+  - `apps/server/package.json`
+  - `packages/legado-source/package.json`
+  - `packages/source-runtime/package.json`
+- 版本序列是 `2.0.x` 补丁位递增（…→ 2.0.20 → 2.0.21 → …），
+  不做「尾数满 10 进位」；旧文档的进位规则已废止，与实际发布序列冲突。
+- 一致性由 `node scripts/check-versions.mjs` 校验（CI 与发布流水线都会跑）：
+  五处不一致、或更新日志最新条目与 package 版本口径对不上（已发布却标未发布、
+  未发布却写了日期、发了版没写日志）都会失败。
+- 前端顶栏版本号由 `apps/web/vite.config.js` 构建时从根 `package.json` 注入；
+  `/api/health` 也返回同一版本，部署后可直接核对落地版本。
 
-   前端顶栏的版本号由 `apps/web/vite.config.js` 在构建时从根 `package.json` 注入，改完根版本后必须重新构建 `apps/web`。
+## 发版流程（主人决定发版后）
 
-2. **构建前端**：
-   ```bash
-   pnpm --filter reader-panghu-web run build
-   ```
-
-3. **推送 GitHub**（需要环境变量 `GITHUB_TOKEN`，不要写入仓库或脚本）：
-   ```bash
-   node push-github.mjs
-   ```
-   （在项目上级目录执行，脚本默认推送到本仓库的 `main`。）
-
-4. **创建 GitHub Release**：tag 为 `v<version>`（如 `v1.4.0`），target 为 `main` 最新提交，release 标题与 tag 一致。
-   Release 发布后 `.github/workflows/docker-publish.yml` 会自动构建
-   `ghcr.io/scantyh/reader-panghu:<version>` 和 `:latest` 多架构镜像。
-
-5. **部署 NAS**：`reader-panghu` 的 compose 里已包含 `Watchtower-Reader`，每 5 分钟检查
-   `com.centurylinklabs.watchtower.enable=true` 的容器。Release 的 `:latest` 更新后，
-   `Reader-PH` 会自动拉取新镜像并重启，数据卷 `/app/data` 不受影响。
-   需要立即生效时，在 NAS 的 Docker/Compose 页面重建 `reader-panghu`，或使用 zspace-cli：
-   先拉取 `ghcr.io/scantyh/reader-panghu:latest`，再对 `reader-panghu` 执行 compose rebuild。
-
-6. **验证**：请求公网首页，确认引用的 `assets/index-*.js` 是新产物且包含当前版本号（如 `v1.4.0`），`/api/health` 的 `uptime` 已重置。用户刷新 F5 即可看到。
+1. 五处 `package.json` 同步升到新版本，更新日志对应条目 date 改为发布日期。
+2. 本地验证：`pnpm verify`（部署静态检查 + 版本一致性 + 全套件）。
+3. 推送 `main`（CI 会跑版本检查、部署静态检查、单元测试与前端构建）。
+4. 创建 GitHub Release：tag 为 `v<version>`，target 为 `main` 最新提交。
+   Release 发布后 `.github/workflows/docker-publish.yml` 先跑同一套 CI，
+   全过才构建 `ghcr.io/scantyh/reader-panghu:<version>` 和 `:latest` 多架构镜像；
+   测试不过镜像不会推送。
+5. 部署 NAS：根目录 `docker-compose.yml` 是生产口径，含 `Reader-PH` 与
+   `Watchtower-Reader`（每 300 秒检查，只更新带
+   `com.centurylinklabs.watchtower.enable=true` 标签的容器，更新后清理旧镜像）。
+   `:latest` 更新后 NAS 自动拉取并重启，数据卷 `/app/data` 不受影响；
+   容器带健康检查（`/api/health`）与日志轮转（单文件 10MB、保留 3 份），
+   停机走 SIGTERM 优雅关闭（30 秒宽限）。
+   `docker/compose.yml` 是本地构建调试口径，没有 Watchtower，不要拿它部署生产。
+6. 验证落地：请求 `/api/health`，确认 `version` 是新版本、`uptime` 已重置、
+   `webUi` 为 true；再看公网首页引用的 `assets/index-*.js` 是新产物。
 
 ## 注意
 
-- 版本号唯一来源是根 `package.json`；不要在代码里硬编码。
-- GitHub 仓库现已公开，Release、tag 和 GHCR 镜像都可匿名访问。
-- 每次发布后建议在 `PROJECT-STATUS.md` 或提交信息里留一句变更摘要。
+- 数据和密钥永不进仓库；GitHub 仓库公开，Release、tag、GHCR 镜像可匿名访问。
+- Watchtower 拉镜像若因网络失败卡住，查 NAS 拉取任务状态并手动重试，
+  不要假设自动更新一定成功——以 `/api/health` 的 version 为准。
+- 每次发布后在提交信息或 `PROJECT-STATUS.md` 留一句变更摘要。
