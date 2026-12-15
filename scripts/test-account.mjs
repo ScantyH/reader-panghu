@@ -21,7 +21,7 @@ const check = (label, condition, detail = '') => {
 }
 const start = async () => {
   server = spawn(process.execPath, ['apps/server/src/index.js'], {
-    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, LOG_LEVEL: 'warn', ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'secret123' },
+    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, LOG_LEVEL: 'warn', ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'secret123', ALLOW_OPEN_REGISTRATION: '1' },
     stdio: ['ignore', 'inherit', 'inherit'],
   })
   for (let i = 0; i < 80; i += 1) {

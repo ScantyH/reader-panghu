@@ -8,35 +8,30 @@
  * real WebView (轻悦时光 / qysg, Flutter Legado forks) can run it; a plain HTTP
  * server cannot — there is no `window`, no DOM, no bridge.
  *
- * This module supplies all three: a jsdom document, jQuery, and a Node
- * implementation of the bridge (`http`, `cookie.*`, `cache.*`, `log`, ...), so an
- * unchanged source bundle can be executed on the server and answer
- * search/detail/toc/content requests over plain HTTP.
+ * This module supplies all three, but the jsdom document and the untrusted
+ * source script run in an isolated child process (`worker.js`, Node permission
+ * model, empty environment, network modules disabled). This parent process
+ * only exchanges JSON with the worker and serves the bridge calls that need
+ * real capabilities (`http`, `cookie.*`, `cache.*`, variables) itself, so a
+ * source script that escapes jsdom reaches only the permission-less worker.
  *
  * The book-source API surface (methods, arguments, return shapes) follows the
  * contract documented by the 轻悦时光 / qysg project.
  */
 
-import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { fork } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { JSDOM, VirtualConsole } from 'jsdom'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
-const JQUERY_SOURCE = readFileSync(require.resolve('jquery'), 'utf8')
+const WORKER_FILE = join(dirname(fileURLToPath(import.meta.url)), 'worker.js')
+const PERMISSION_FLAG = Number(process.versions.node.split('.')[0]) >= 23 ? '--permission' : '--experimental-permission'
 const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
-
-/** Bridge call names this runtime can serve without a human in front of it. */
-const INTERACTIVE_CALLS = new Set([
-  'startBrowser',
-  'startBrowserWithShouldOverrideUrlLoading',
-  'startBrowserDp',
-  'startBrowserDpwithHtml',
-  'webview',
-  'getVerificationCode',
-  'back',
-])
 
 export class SourceError extends Error {
   constructor(message, { code = 'SOURCE_ERROR', cause } = {}) {
@@ -58,30 +53,6 @@ function decodeBody(buffer, contentType) {
   } catch {
     return new TextDecoder('utf-8').decode(buffer)
   }
-}
-
-/**
- * Sources return `JSON.stringify(payload)` for the structured functions. Parse
- * that back into real values, leaving plain text (content) untouched.
- */
-function parseJsonish(value) {
-  if (typeof value !== 'string') return value
-  const text = value.trim()
-  if (!text) return value
-  const first = text[0]
-  if (first !== '[' && first !== '{' && first !== '"') return value
-  try {
-    return JSON.parse(text)
-  } catch {
-    return value
-  }
-}
-
-function withTimeout(promise, ms, label) {  let timer
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new SourceError(`${label} timed out after ${ms}ms`, { code: 'SOURCE_TIMEOUT' })), ms)
-  })
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
 /** In-memory cookie jar, keyed by origin, mirroring the client bridge semantics. */
@@ -127,29 +98,23 @@ class CookieJar {
   remove(url) {
     this.jars.delete(this.#bucket(url))
   }
-
-  toJSON() {
-    return Object.fromEntries([...this.jars].map(([origin, bucket]) => [origin, Object.fromEntries(bucket)]))
-  }
 }
 
-/** 书源变量存储：按书源地址分文件，放在 DATA_DIR/vars 下 */
+/** 书源变量存储：按书源地址分文件，放在 DATA_DIR/vars 下（只在父进程读写） */
 function varsFile(scope) {
-  const fs = require('node:fs')
-  const crypto = require('node:crypto')
   const dir = (process.env.DATA_DIR || 'data') + '/vars'
   try {
-    fs.mkdirSync(dir, { recursive: true })
+    mkdirSync(dir, { recursive: true })
   } catch {
     /* 忽略 */
   }
-  const hash = crypto.createHash('sha1').update(String(scope || 'default')).digest('hex').slice(0, 16)
+  const hash = createHash('sha1').update(String(scope || 'default')).digest('hex').slice(0, 16)
   return dir + '/' + hash + '.json'
 }
 
 function readVars(scope) {
   try {
-    return JSON.parse(require('node:fs').readFileSync(varsFile(scope), 'utf8'))
+    return JSON.parse(readFileSync(varsFile(scope), 'utf8'))
   } catch {
     return {}
   }
@@ -157,10 +122,65 @@ function readVars(scope) {
 
 function writeVars(scope, data) {
   try {
-    require('node:fs').writeFileSync(varsFile(scope), JSON.stringify(data, null, 2), 'utf8')
+    writeFileSync(varsFile(scope), JSON.stringify(data, null, 2), 'utf8')
   } catch {
     /* 忽略 */
   }
+}
+
+/**
+ * worker 在 permission 模型下允许读的路径：运行时代码目录与各级
+ * node_modules（jsdom/jquery 及其依赖）。数据目录不在其中。
+ */
+function workerReadPaths() {
+  const paths = new Set()
+  const add = (path) => {
+    if (!path || !existsSync(path)) return
+    paths.add(path)
+    try {
+      paths.add(realpathSync(path))
+    } catch {
+      /* 忽略 */
+    }
+  }
+  add(dirname(WORKER_FILE))
+  let dir = dirname(WORKER_FILE)
+  for (;;) {
+    add(join(dir, 'node_modules'))
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  for (const name of ['jquery', 'jsdom']) {
+    try {
+      add(dirname(require.resolve(name)))
+    } catch {
+      /* 依赖缺失时 worker 启动会明确报错 */
+    }
+  }
+  return [...paths]
+}
+
+/** 以 root 运行时尽量降权到 nobody；仓库路径对 nobody 不可达时保持原用户，
+ *  permission 模型仍限制文件/进程面。 */
+function dropUidOptions() {
+  if (typeof process.getuid !== 'function' || process.getuid() !== 0) return {}
+  let dir = dirname(WORKER_FILE)
+  const parts = []
+  for (;;) {
+    parts.push(dir)
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  const reachable = parts.every((part) => {
+    try {
+      return (statSync(part).mode & 0o005) === 0o005
+    } catch {
+      return false
+    }
+  })
+  return reachable ? { uid: 65534, gid: 65534 } : {}
 }
 
 export class WebviewSourceRuntime {
@@ -194,117 +214,148 @@ export class WebviewSourceRuntime {
     this.logs = []
     /** @type {string[]} */
     this.unsupported = []
-    this.dom = null
+    this.exposed = []
+    this.missingFunctions = []
+    this.exports = {}
     this.window = null
+    this.child = null
+    this.sequence = 0
+    this.pending = new Map()
+    this.stderrTail = ''
   }
 
   async init() {
-    let html = this.html
-    for (const { from, to } of this.rewrites) {
-      if (from) html = html.split(from).join(to)
-    }
-
-    const virtualConsole = new VirtualConsole()
-    virtualConsole.on('jsdomError', (error) => {
-      this.#log(`jsdom: ${error.message}`)
-    })
-
-    this.dom = new JSDOM(html, {
-      url: this.baseUrl,
-      runScripts: 'outside-only',
-      pretendToBeVisual: true,
-      virtualConsole,
-    })
-    this.window = this.dom.window
-
-    this.window.flutter_inappwebview = { callHandler: (name, ...args) => this.#handleBridgeCall(name, args) }
-    this.window.flutterBridge = undefined
-
-    // jQuery first: sources assume `$` from their <script src> tag, which the
-    // server never fetches.
-    this.window.eval(JQUERY_SOURCE)
-
     if (this.key) {
       // 新版起点类书源从 qdAuthToken + qdAuthKey 读取密钥（pyqdKey 是旧版缓存键），
-      // 这里同时写入，服务端无弹窗也能直接使用书源密钥。
+      // 这里同时写入，服务端无弹窗也能直接使用书源密钥。缓存留在父进程，
+      // worker 经桥接 cache.get 读取，密钥不进 worker 环境。
       this.cache.set('pyqdKey', this.key)
       this.cache.set('qdAuthKey', this.key)
       this.cache.set('qdAuthToken', createHash('md5').update(`${this.key}|${Date.now()}`).digest('hex'))
       this.cache.set('LoginInfo', JSON.stringify({ 书源密钥: this.key, key: this.key }))
-      // 起点类书源用 pyqdDid 做设备指纹；每次请求都随机生成会很快触发设备数上限
       this.cache.set('pyqdDid', this.deviceId)
     }
 
-    // All inline scripts must run as ONE unit: sources declare helper classes
-    // (`class FlutterJSBridge`) in one <script> and instantiate them in the next,
-    // and class bindings do not survive from one eval scope to the next.
-    const scripts = [...this.window.document.querySelectorAll('script')].filter((el) => !el.getAttribute('src'))
-    const bundle = scripts.map((el) => el.textContent || '').join('\n;\n')
-    const exportShim = `;window.__sourceRuntime = (function () {
-      var names = ['search', 'info', 'chapter', 'content', 'getfinds', 'find', 'pay', 'getloginurl', 'login', 'imagedecrypt', 'shouldOverrideUrlLoading'];
-      var out = {};
-      for (var i = 0; i < names.length; i++) {
-        var n = names[i];
-        try { out[n] = (typeof eval(n) === 'function') ? eval(n) : null; } catch (e) { out[n] = null; }
-      }
-      return out;
-    })();`
+    const execArgv = [
+      PERMISSION_FLAG,
+      ...workerReadPaths().map((path) => `--allow-fs-read=${path}`),
+      '--max-old-space-size=512',
+    ]
+    this.child = fork(WORKER_FILE, [], {
+      execArgv,
+      env: {},
+      cwd: tmpdir(),
+      silent: true,
+      ...dropUidOptions(),
+    })
+    this.child.stderr?.on('data', (chunk) => {
+      this.stderrTail = (this.stderrTail + chunk.toString()).slice(-2000)
+    })
+    this.child.stdout?.on('data', () => {})
+    this.child.on('message', (message) => this.#onMessage(message))
+    this.child.on('exit', (code) => {
+      const error = new SourceError(
+        `[${this.name}] source worker exited (${code})${this.stderrTail ? `: ${this.stderrTail.trim().slice(-300)}` : ''}`,
+        { code: 'SOURCE_WORKER_EXIT' },
+      )
+      for (const pending of this.pending.values()) pending.reject(error)
+      this.pending.clear()
+      this.child = null
+    })
 
-    try {
-      this.window.eval(bundle + exportShim)
-    } catch (error) {
-      throw new SourceError(`[${this.name}] source bundle failed to evaluate: ${error.message}`, {
-        code: 'SOURCE_SCRIPT_ERROR',
-        cause: error,
-      })
-    }
-
-    /** @type {Record<string, Function|null>} */
-    this.exports = this.window.__sourceRuntime || {}
-    this.exposed = Object.entries(this.exports)
-      .filter(([, value]) => typeof value === 'function')
-      .map(([name]) => name)
-
-    const missing = ['search', 'info', 'chapter', 'content'].filter((fn) => !this.exposed.includes(fn))
-    if (missing.length === 4) {
-      throw new SourceError(`[${this.name}] source defines no book-source functions`, { code: 'SOURCE_INVALID' })
-    }
-    this.missingFunctions = missing
+    await this.#request(
+      'init',
+      {
+        options: {
+          html: this.html,
+          name: this.name,
+          baseUrl: this.baseUrl,
+          timeoutMs: this.timeoutMs,
+          userAgent: this.userAgent,
+          deviceId: this.deviceId,
+          rewrites: this.rewrites,
+          debugBridge: Boolean(process.env.SOURCE_DEBUG_BRIDGE),
+        },
+      },
+      this.timeoutMs + 15000,
+    )
     return this
   }
 
-  #log(line) {
-    if (this.logs.length < 200) this.logs.push(String(line))
+  #onMessage(message) {
+    if (message?.type === 'bridge') {
+      this.#handleBridgeCall(message.name, message.args || [])
+        .then((value) => this.child?.send({ type: 'bridge-result', id: message.id, ok: true, value: value ?? null }))
+        .catch((error) =>
+          this.child?.send({
+            type: 'bridge-result',
+            id: message.id,
+            ok: false,
+            error: String(error?.message || error),
+            code: error?.code || 'SOURCE_BRIDGE',
+          }),
+        )
+      return
+    }
+    if (message?.type !== 'result') return
+    const pending = this.pending.get(message.id)
+    if (!pending) return
+    this.pending.delete(message.id)
+    const state = message.state || {}
+    this.exposed = state.exposed || this.exposed
+    this.missingFunctions = state.missingFunctions || this.missingFunctions
+    this.logs = state.logs || this.logs
+    this.unsupported = state.unsupported || this.unsupported
+    this.window = {}
+    for (const name of state.windowFunctions || []) {
+      this.window[name] = (...args) => this.#request('callWindow', { fn: name, args }, this.timeoutMs + 5000)
+    }
+    if (message.ok) pending.resolve(message.value ?? null)
+    else pending.reject(new SourceError(message.error || 'source worker failed', { code: message.code || 'SOURCE_ERROR' }))
   }
 
-  async #handleBridgeCall(name, args) {
-    if (process.env.SOURCE_DEBUG_BRIDGE) {
-      const head = args.map((value) => (typeof value === 'string' ? value.slice(0, 120) : value)).slice(0, 2)
-      console.error(`[bridge] ${name} ${JSON.stringify(head)}`)
+  #request(type, payload, timeoutMs) {
+    if (!this.child) {
+      return Promise.reject(new SourceError('runtime not initialised; call init() first', { code: 'SOURCE_STATE' }))
     }
+    this.sequence += 1
+    const id = this.sequence
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        this.dispose()
+        reject(new SourceError(`${this.name} ${type} timed out after ${timeoutMs}ms`, { code: 'SOURCE_TIMEOUT' }))
+      }, timeoutMs)
+      this.pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer)
+          resolve(value)
+        },
+        reject: (error) => {
+          clearTimeout(timer)
+          reject(error)
+        },
+      })
+      this.child.send({ type, id, ...payload })
+    })
+  }
+
+  /** 桥接调用中需要真实能力的子集，在父进程执行 */
+  async #handleBridgeCall(name, args) {
     switch (name) {
       case 'getVariable': {
-        const key = String(args[0] ?? '')
         const vars = readVars(this.baseUrl)
+        const key = String(args[0] ?? '')
         return vars[key] === undefined ? null : vars[key]
       }
       case 'setVariable': {
-        const key = String(args[0] ?? '')
-        const value = String(args[1] ?? '')
         const vars = readVars(this.baseUrl)
-        vars[key] = value
+        vars[String(args[0] ?? '')] = String(args[1] ?? '')
         writeVars(this.baseUrl, vars)
-        return value
+        return String(args[1] ?? '')
       }
-      case 'log':
-        this.#log(args[0])
-        return true
-      case 'text':
-        this.#log(`[text:${args[0]}] ${args[1]}`)
-        return true
-      case 'showToast':
-        this.#log(`[toast] ${args[0]}`)
-        return true
+      case 'getLoginUser':
+        return readVars(this.baseUrl).loginUser || ''
       case 'http':
         return this.#http(args)
       case 'cookie.get':
@@ -328,99 +379,10 @@ export class WebviewSourceRuntime {
       case 'cache.remove':
         this.cache.delete(String(args[0]))
         return null
-      case 'CookieJar':
-        return true
-      case 'getWebViewUA':
-        return this.userAgent
-      case 'id':
-        return this.deviceId
-      case 'device':
-        return 'server'
-      case 'version':
-        return '0.1.0'
-      case 'buildNumber':
-        return '0'
-      case 'toTraditional':
-      case 'toSimplified':
-        return String(args[0] ?? '')
-      case 'base64encode':
-        return Buffer.from(String(args[0] ?? ''), 'utf8').toString('base64')
-      case 'base64decode':
-        return Buffer.from(String(args[0] ?? ''), 'base64').toString('utf8')
-      case 'addbook':
-        this.#log(`[addbook] ${args[0]}`)
-        return ''
-      /* ── 轻悦 / 时光 规则说明里要求的桥接接口 ── */
-      case 'htmlToText': {
-        const html = String(args[0] ?? '')
-        return html
-          .replace(/<br\s*\/?>/gi, '\n')
-          .replace(/<\/p>/gi, '\n')
-          .replace(/<[^>]+>/g, '')
-          .replace(/&nbsp;/g, ' ')
-          .replace(/&amp;/g, '&')
-          .replace(/&lt;/g, '<')
-          .replace(/&gt;/g, '>')
-          .trim()
-      }
-      case 'getWidth':
-        return 412
-      case 'getHeight':
-        return 892
-      case 'getsourceurl':
-        return this.baseUrl
-      case 'getReadBook':
-        return typeof args[0] === 'string' ? args[0] : ''
-      case 'getdurChapterIndex':
-        return Number(args[0] ?? 0) || 0
-      case 'getsearch':
-        return String(args[0] ?? '')
-      case 'getDirectoryList':
-        return ''
-      case 'getLoginUser':
-        return readVars(this.baseUrl).loginUser || ''
-      case 'setHtml':
-        return ''
-      case 'openurl':
-      case 'startBrowser':
-      case 'startBrowserDp':
-      case 'startBrowserDpwithHtml':
-      case 'startBrowserDpWithShouldOverrideUrlLoading':
-      case 'startBrowserWithShouldOverrideUrlLoading':
-        return ''
-      case 'back':
-        return ''
-      case 'refreshContent':
-      case 'refreshExplore':
-        return ''
-      case 'getVerificationCode':
-        return ''
-      case 'showsvg':
-      case 'getsvg':
-      case 'addsvg':
-        return ''
-      case 'voice':
-      case 'putLyric':
-      case 'showvideoplay':
-        return ''
-      case 'webview':
-      case 'webviewajax':
-        return ''
-      case 'searchbook':
-        return ''
-      case 'showLongToast':
-        return this.#log(`[toast] ${String(args[0] ?? '')}`)
-      case 'utf8ToGbkUrlEncoded':
-        return encodeURIComponent(String(args[0] ?? ''))
       default:
-        if (INTERACTIVE_CALLS.has(name)) {
-          this.unsupported.push(name)
-          this.#log(`[unsupported] ${name} needs an interactive client`)
-          return ''
-        }
-        this.unsupported.push(name)
-        this.#log(`[unsupported] ${name}`)
-        throw new SourceError(`bridge call "${name}" is not implemented on the server`, { code: 'SOURCE_BRIDGE_UNSUPPORTED' })
+        throw new SourceError(`bridge call "${name}" is not implemented on the server`, {
+          code: 'SOURCE_BRIDGE_UNSUPPORTED',
+        })
     }
   }
 
@@ -489,19 +451,14 @@ export class WebviewSourceRuntime {
    * Invoke a source function and normalize the result to a plain JS value.
    * Sources answer with JSON text (`JSON.stringify([...])`) for the structured
    * functions and with plain text for content, so JSON is parsed when it parses.
+   * （归一化在 worker 内完成，父进程只收纯数据。）
    */
   async call(fn, ...args) {
-    if (!this.window) throw new SourceError('runtime not initialised; call init() first', { code: 'SOURCE_STATE' })
-    const target = this.exports?.[fn]
-    if (typeof target !== 'function') {
+    if (!this.child) throw new SourceError('runtime not initialised; call init() first', { code: 'SOURCE_STATE' })
+    if (!this.exposed.includes(fn)) {
       throw new SourceError(`[${this.name}] source has no function "${fn}"`, { code: 'SOURCE_NO_FUNCTION' })
     }
-    const value = await withTimeout(
-      Promise.resolve(target.apply(this.window, args)),
-      this.timeoutMs,
-      `${this.name}.${fn}`,
-    )
-    return value === undefined ? null : parseJsonish(value)
+    return this.#request('call', { fn, args }, this.timeoutMs + 5000)
   }
 
   search(keyword, page = 1) {
@@ -532,27 +489,23 @@ export class WebviewSourceRuntime {
 
   /** Invoke a function verbatim, without JSON normalization. */
   async callRaw(fn, ...args) {
-    if (!this.window) throw new SourceError('runtime not initialised; call init() first', { code: 'SOURCE_STATE' })
-    const target = this.exports?.[fn]
-    if (typeof target !== 'function') {
+    if (!this.child) throw new SourceError('runtime not initialised; call init() first', { code: 'SOURCE_STATE' })
+    if (!this.exposed.includes(fn)) {
       throw new SourceError(`[${this.name}] source has no function "${fn}"`, { code: 'SOURCE_NO_FUNCTION' })
     }
-    const value = await withTimeout(
-      Promise.resolve(target.apply(this.window, args)),
-      this.timeoutMs,
-      `${this.name}.${fn}`,
-    )
-    return value === undefined ? null : value
+    return this.#request('callRaw', { fn, args }, this.timeoutMs + 5000)
   }
 
   dispose() {
+    const child = this.child
+    this.child = null
+    this.window = null
+    if (!child) return
     try {
-      this.window?.close()
+      child.kill('SIGKILL')
     } catch {
       /* ignore */
     }
-    this.dom = null
-    this.window = null
   }
 }
 

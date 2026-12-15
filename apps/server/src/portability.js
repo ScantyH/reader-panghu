@@ -142,12 +142,14 @@ export function registerPortability(app, { store }) {
     if (store.findUserByName(username)) return fail('用户名已存在')
     const { hashPassword } = await import('./auth.js')
     const user = store.createUser(username, hashPassword(password), 'user')
-    const limit = (value) => Math.max(0, Math.floor(Number(value) || 0))
-    const flag = (value) => (value === undefined ? true : Boolean(value))
+    // 未显式传配额/开关时用最小权限默认值；管理员在界面里勾选的值会原样传入
+    const limit = (value, fallback) =>
+      value === undefined ? fallback : Math.max(0, Math.floor(Number(value) || 0))
+    const flag = (value) => Boolean(value)
     store.updateUserSettings(user.id, {
       note: String(req.body?.note || '').slice(0, 60),
-      bookLimit: limit(req.body?.bookLimit),
-      sourceLimit: limit(req.body?.sourceLimit),
+      bookLimit: limit(req.body?.bookLimit, 200),
+      sourceLimit: limit(req.body?.sourceLimit, 50),
       allowWebdav: flag(req.body?.allowWebdav),
       allowWarehouse: flag(req.body?.allowWarehouse),
       allowEditSources: flag(req.body?.allowEditSources),

@@ -9,6 +9,7 @@ const username = ref('')
 const password = ref('')
 const busy = ref(false)
 const authEnabled = ref(false)
+const registrationOpen = ref(true)
 
 async function submit() {
   const name = username.value.trim()
@@ -33,6 +34,8 @@ onMounted(async () => {
   try {
     const info = await api.getAuthMode()
     authEnabled.value = Boolean(info?.enabled)
+    registrationOpen.value = info?.registrationOpen !== false
+    if (!registrationOpen.value) mode.value = 'login'
     // 已经登录过就直接进书架
     if (authEnabled.value) {
       const me = await api.getUserInfo().catch(() => null)
@@ -55,7 +58,7 @@ onMounted(async () => {
 
       <div class="group-tabs" style="justify-content: center">
         <button class="group-tab" :class="{ active: mode === 'login' }" @click="mode = 'login'">登录</button>
-        <button class="group-tab" :class="{ active: mode === 'register' }" @click="mode = 'register'">注册</button>
+        <button v-if="registrationOpen" class="group-tab" :class="{ active: mode === 'register' }" @click="mode = 'register'">注册</button>
       </div>
 
       <div class="field">
@@ -72,7 +75,7 @@ onMounted(async () => {
       </button>
 
       <p class="muted" style="font-size: 12px; margin-top: 20px; text-align: center">
-        第一个注册的账号会创建用户体系；未注册任何账号时实例保持单用户模式。
+        第一个注册的账号会成为管理员；之后默认关闭自助注册，由管理员在设置里创建子账号。
       </p>
       <div style="text-align: center; margin-top: 16px">
         <router-link class="ghost" to="/bookshelf" style="font-size: 13px; color: var(--color-primary)">先随便看看 →</router-link>

@@ -50,7 +50,8 @@ const dataDir = mkdtempSync(join(tmpdir(), 'reader-panghu-verify-'))
 console.log(`临时实例：port=${port} data=${dataDir}`)
 
 const server = spawn(process.execPath, ['apps/server/src/index.js'], {
-  env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, LOG_LEVEL: 'warn', DISABLE_SHELF_REPAIR: '1' },
+  // 套件要测多用户注册流程，验证实例显式开放注册；生产默认关闭由单测覆盖
+  env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, LOG_LEVEL: 'warn', DISABLE_SHELF_REPAIR: '1', ALLOW_OPEN_REGISTRATION: '1' },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
 

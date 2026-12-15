@@ -29,7 +29,7 @@ process.on('exit', () => {
   }
 })
 
-test('管理员排在最前，默认配额与开关齐全', () => {
+test('管理员排在最前，新账号默认最小权限', () => {
   const store = openDatabase(tempFile())
   store.createUser('boss', 'x', 'admin')
   store.createUser('sub', 'y')
@@ -38,8 +38,10 @@ test('管理员排在最前，默认配额与开关齐全', () => {
   assert.equal(users[0].role, 'admin')
   assert.equal(users[0].bookLimit, 0)
   assert.equal(users[0].sourceLimit, 0)
-  assert.equal(users[0].allowWebdav, 1)
-  assert.equal(users[0].allowEditSources, 1)
+  assert.equal(users[0].allowWebdav, 0)
+  assert.equal(users[0].allowWarehouse, 0)
+  assert.equal(users[0].allowEditSources, 0)
+  assert.equal(users[0].allowEditRss, 0)
   store.db.close()
 })
 
@@ -92,7 +94,7 @@ test('老库 users 表缺列时自动补列', () => {
   const user = store.getUserById(1)
   assert.equal(user.bookLimit, 0)
   assert.equal(user.sourceLimit, 0)
-  assert.equal(user.allowWebdav, 1)
+  assert.equal(user.allowWebdav, 0)
   store.updateUserSettings(1, { bookLimit: 5 })
   assert.equal(store.getUserById(1).bookLimit, 5)
   store.db.close()

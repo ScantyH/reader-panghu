@@ -2,12 +2,34 @@
  * 多用户数据隔离 test。
  *
  *   1. 单用户模式下数据落到默认用户
- *   2. 注册两个用户后，各自的书架 / 书源 / 配置互相不可见
+ *   2. 管理员创建两个子账号后，各自的书架 / 书源 / 配置互相不可见
  *
- *   node scripts/test-isolation.mjs [baseUrl]
+ *   node scripts/test-isolation.mjs
  */
 
-const base = (process.argv[2] || 'http://127.0.0.1:18080').replace(/\/+$/, '')
+// 自带临时实例：注册默认关闭，子账号由管理员创建并显式授权编辑书源
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const port = 18900 + Math.floor(Math.random() * 90)
+const dataDir = mkdtempSync(join(tmpdir(), 'reader-panghu-iso-'))
+const base = `http://127.0.0.1:${port}`
+const server = spawn(process.execPath, ['apps/server/src/index.js'], {
+  env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, LOG_LEVEL: 'warn', ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'secret123' },
+  stdio: ['ignore', 'inherit', 'inherit'],
+})
+process.on('exit', () => {
+  try { server.kill() } catch {}
+  try { rmSync(dataDir, { recursive: true, force: true }) } catch {}
+})
+for (let attempt = 0; attempt < 80; attempt += 1) {
+  try {
+    if ((await fetch(`${base}/api/health`)).ok) break
+  } catch {}
+  await new Promise((resolve) => setTimeout(resolve, 250))
+}
 
 const call = async (path, { method = 'GET', body, token } = {}) => {
   const init = { method, headers: {} }
@@ -29,10 +51,23 @@ const stamp = Date.now().toString(36)
 const userA = { username: `iso_a_${stamp}`, password: 'secret123' }
 const userB = { username: `iso_b_${stamp}`, password: 'secret123' }
 
-const tokenA = requireOk(await call('/reader3/register', { method: 'POST', body: userA }), '注册 A').token
-const tokenB = requireOk(await call('/reader3/register', { method: 'POST', body: userB }), '注册 B')
-  .token
-console.log('  ✓ 注册两个用户')
+const adminToken = requireOk(
+  await call('/reader3/login', { method: 'POST', body: { username: 'admin', password: 'secret123' } }),
+  '管理员登录',
+).token
+for (const user of [userA, userB]) {
+  requireOk(
+    await call('/reader3/createUser', {
+      method: 'POST',
+      token: adminToken,
+      body: { ...user, bookLimit: 0, sourceLimit: 0, allowEditSources: true, allowEditRss: true },
+    }),
+    `管理员创建 ${user.username}`,
+  )
+}
+const tokenA = requireOk(await call('/reader3/login', { method: 'POST', body: userA }), '登录 A').token
+const tokenB = requireOk(await call('/reader3/login', { method: 'POST', body: userB }), '登录 B').token
+console.log('  ✓ 管理员创建两个子账号并登录')
 
 // 各自加一本书（本地书 URL 用不同后缀区分）
 const bookA = { name: 'A 的书', author: 'A', bookUrl: 'local://txt/iso-a', origin: 'local://txt' }
@@ -74,3 +109,5 @@ if (bookA2 && Number(bookA2.durChapterIndex) === 5) throw new Error('B 改动了
 console.log('  ✓ 进度写入不串用户')
 
 console.log('\n多用户隔离 checks passed')
+
+server.kill()

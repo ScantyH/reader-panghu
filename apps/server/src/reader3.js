@@ -10,7 +10,9 @@
  * not by this server (yet), so they only contribute to the source list.
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { strToU8, zipSync } from 'fflate'
@@ -146,6 +148,154 @@ function buildEpubFile(book, chapters) {
       `<spine toc="ncx">${spineItems.join('')}</spine>\n</package>`,
   )
   return zipSync(files)
+}
+
+
+/** 解析书源内置线路表（如胖虎的 QD_FIXED），供段评代理白名单与线路测速共用 */
+const sourceLinesOf = (source) => {
+  const html = String(source?.html || '')
+  const lines = []
+  const fixed = /QD_FIXED\s*=\s*\[([\s\S]*?)\]\s*\.filter/.exec(html)?.[1] || ''
+  for (const match of fixed.matchAll(/\{\s*name:\s*["']([^"']+)["']\s*,\s*url:\s*["']([^"']+)["']\s*\}/g)) {
+    const name = match[1].trim()
+    const url = match[2].trim().replace(/\/$/, '')
+    if (/^https?:\/\//i.test(url) && !lines.some((line) => line.url === url)) lines.push({ name, url })
+  }
+  if (!lines.length) {
+    const main = /var\s+API\s*=\s*["']([^"']+)["']/.exec(html)?.[1]
+    if (main) lines.push({ name: '主线路', url: main.replace(/\/$/, '') })
+  }
+  return lines
+}
+
+const originOf = (value) => {
+  try {
+    const url = new URL(String(value || ''))
+    return /^https?:$/.test(url.protocol) ? url.origin : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 段评代理可达的 origin 白名单（当前用户自己的书源，结构化精确比对）。
+ * trusted = 用户显式配置的地址（bookSourceUrl / 已选线路），允许指向局域网；
+ * 仅出现在书源脚本线路表里的 origin 是书源作者提供的，只允许公网地址，
+ * 防止恶意书源把线路指向 localhost/内网借代理打内网。
+ */
+const dpOriginsOf = (sources) => {
+  const known = new Set()
+  const trusted = new Set()
+  for (const source of sources || []) {
+    for (const value of [source?.bookSourceUrl, source?._line?.url]) {
+      const origin = originOf(value)
+      if (origin) {
+        known.add(origin)
+        trusted.add(origin)
+      }
+    }
+    const searchOrigin = originOf(String(source?.searchUrl || '').split(',{')[0])
+    if (searchOrigin) known.add(searchOrigin)
+    for (const line of sourceLinesOf(source)) {
+      const origin = originOf(line.url)
+      if (origin) known.add(origin)
+    }
+  }
+  return { known, trusted }
+}
+
+const isPrivateIp = (ip) => {
+  const value = String(ip || '').toLowerCase()
+  if (value.startsWith('::ffff:')) return isPrivateIp(value.slice(7))
+  if (value.includes(':')) {
+    return value === '::1' || value === '::' || value.startsWith('fe8') || value.startsWith('fe9') ||
+      value.startsWith('fea') || value.startsWith('feb') || value.startsWith('fc') || value.startsWith('fd')
+  }
+  const parts = value.split('.').map(Number)
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
+  const [a, b] = parts
+  return a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19)) ||
+    (a === 100 && b >= 64 && b <= 127)
+}
+
+const isLinkLocalIp = (ip) => {
+  const value = String(ip || '').toLowerCase().replace(/^::ffff:/, '')
+  return value.startsWith('169.254.') || value.startsWith('fe8') || value.startsWith('fe9') ||
+    value.startsWith('fea') || value.startsWith('feb')
+}
+
+/** 先校验后请求：origin 必须在白名单内，私网地址只放行用户显式配置的 origin */
+const assertDpTarget = async (url, { known, trusted }) => {
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new Error('不允许的书源地址')
+  if (!known.has(url.origin)) throw new Error('不允许的书源地址')
+  const host = url.hostname.toLowerCase()
+  const addresses = isIP(host) ? [host] : (await lookup(host, { all: true })).map((entry) => entry.address)
+  if (!addresses.length) throw new Error('书源地址无法解析')
+  if (addresses.some(isLinkLocalIp)) throw new Error('不允许的书源地址')
+  if (!trusted.has(url.origin) && addresses.some(isPrivateIp)) throw new Error('不允许的书源地址')
+}
+
+/** 带校验的段评出站请求：逐跳校验重定向，限制响应大小 */
+const fetchDp = async (startUrl, { headers, origins, maxBytes }) => {
+  let url = new URL(startUrl)
+  for (let hop = 0; hop <= 5; hop += 1) {
+    await assertDpTarget(url, origins)
+    const response = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(20000) })
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get('location')
+      if (!location || hop === 5) throw new Error('段评页面重定向异常')
+      url = new URL(location, url)
+      continue
+    }
+    const reader = response.body?.getReader()
+    const chunks = []
+    let size = 0
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        size += value.length
+        if (size > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error('段评响应过大')
+        }
+        chunks.push(Buffer.from(value))
+      }
+    }
+    return {
+      status: response.status,
+      ok: response.ok,
+      contentType: response.headers.get('content-type') || 'application/octet-stream',
+      buffer: Buffer.concat(chunks),
+      finalUrl: url,
+    }
+  }
+  throw new Error('段评页面重定向异常')
+}
+
+/** 段评代理 token：HMAC 签名绑定 origin + 用户 + 过期时间，防篡改与转借 */
+const DP_TOKEN_SECRET = randomBytes(32)
+const DP_TOKEN_TTL_MS = 2 * 60 * 60 * 1000
+const signDpToken = (origin, userId) => {
+  const payload = Buffer.from(JSON.stringify({ o: origin, u: userId, exp: Date.now() + DP_TOKEN_TTL_MS })).toString('base64url')
+  const signature = createHmac('sha256', DP_TOKEN_SECRET).update(payload).digest('base64url')
+  return `${payload}.${signature}`
+}
+const verifyDpToken = (token, userId) => {
+  const [payload, signature] = String(token || '').split('.')
+  if (!payload || !signature) return ''
+  const expected = createHmac('sha256', DP_TOKEN_SECRET).update(payload).digest()
+  const given = Buffer.from(signature, 'base64url')
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return ''
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
+    if (!data.o || data.u !== userId || Number(data.exp) < Date.now()) return ''
+    return String(data.o)
+  } catch {
+    return ''
+  }
 }
 
 export function registerReader3(app, { store, dataDir, options = {} }) {
@@ -1360,38 +1510,28 @@ async function primeBook(book) {
     }
   })
 
-  /** 段评网页代理：把书源页面放到同源 HTTPS 下，保留网页全部交互 */
+  /** 段评网页代理：把书源页面放到同源下，保留网页全部交互。
+   *  开启多用户后必须登录（auth 钩子拦截）；origin 先校验后请求。 */
   app.get('/reader3/dpPage', async (req, reply) => {
     const sourceUrl = String(req.query?.url || '')
     if (!/^https?:\/\//i.test(sourceUrl)) return reply.code(400).send('缺少段评页面地址')
     try {
-      const response = await fetch(sourceUrl, {
+      const origins = dpOriginsOf(store.listSources())
+      const target = new URL(sourceUrl)
+      await assertDpTarget(target, origins)
+      const response = await fetchDp(target, {
+        origins,
+        maxBytes: 5 * 1024 * 1024,
         headers: {
           'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36',
-          referer: new URL(sourceUrl).origin + '/',
+          referer: target.origin + '/',
           accept: 'text/html,application/xhtml+xml',
         },
-        signal: AbortSignal.timeout(20000),
       })
       if (!response.ok) return reply.code(response.status).send('段评页面加载失败')
-      const origin = new URL(sourceUrl).origin
-      const sourceJson = JSON.stringify(store.listSources())
-      const known =
-        sourceJson.includes(origin) ||
-        new URL(origin).port === '4280' ||
-        store.listSources().some((source) =>
-          sourceLinesOf(source).some((line) => {
-            try {
-              return new URL(line.url).origin === origin
-            } catch {
-              return false
-            }
-          }),
-        )
-      if (!known) return reply.code(403).send('不允许的书源地址')
-      const token = Buffer.from(origin).toString('base64url')
-      const prefix = `/reader3/dp/${token}`
-      let html = await response.text()
+      const origin = response.finalUrl.origin
+      const prefix = `/reader3/dp/${signDpToken(origin, req.userId ?? 1)}`
+      let html = response.buffer.toString('utf8')
       const theme = String(req.query?.theme || 'light') === 'dark' ? 'dark' : 'light'
       const bg = /^(?:#[0-9a-f]{3,8}|rgba?\([^)]*\))$/i.test(String(req.query?.bg || '')) ? String(req.query.bg) : '#e9dfc7'
       const inject = `<style>body{--bg:${bg} !important;background:${bg} !important;}</style><script>(function(){var t=${JSON.stringify(theme)};try{localStorage.setItem('qd_theme',t);}catch(e){}function apply(){document.body.classList.toggle('dark',t==='dark');var b=document.getElementById('btnTheme');if(b)b.textContent=t==='dark'?'☾':'☀';}if(document.body)apply();else document.addEventListener('DOMContentLoaded',apply);})();</script>`
@@ -1402,7 +1542,8 @@ async function primeBook(book) {
       html = html.split(origin).join(prefix)
       return reply.type('text/html; charset=utf-8').send(html)
     } catch (error) {
-      return reply.code(502).send(`段评页面加载失败：${error.message}`)
+      const status = error.message === '不允许的书源地址' ? 403 : 502
+      return reply.code(status).send(status === 403 ? error.message : `段评页面加载失败：${error.message}`)
     }
   })
 
@@ -1410,43 +1551,25 @@ async function primeBook(book) {
     const wildcard = String(req.params['*'] || '')
     const slash = wildcard.indexOf('/')
     if (slash <= 0) return reply.code(400).send('无效代理地址')
-    let origin = ''
-    try {
-      origin = Buffer.from(wildcard.slice(0, slash), 'base64url').toString('utf8')
-    } catch {
-      return reply.code(400).send('无效代理地址')
-    }
-    if (!/^https?:\/\//i.test(origin)) return reply.code(400).send('无效代理地址')
-    const sourceJson = JSON.stringify(store.listSources())
-    const known =
-      sourceJson.includes(origin) ||
-      new URL(origin).port === '4280' ||
-      store.listSources().some((source) =>
-        sourceLinesOf(source).some((line) => {
-          try {
-            return new URL(line.url).origin === origin
-          } catch {
-            return false
-          }
-        }),
-      )
-    if (!known) return reply.code(403).send('不允许的书源地址')
+    const origin = verifyDpToken(wildcard.slice(0, slash), req.userId ?? 1)
+    if (!origin) return reply.code(403).send('代理地址无效或已过期，请重新打开段评')
     const rest = wildcard.slice(slash)
     const query = String(req.raw.url || '').includes('?') ? String(req.raw.url).slice(String(req.raw.url).indexOf('?')) : ''
     try {
-      const response = await fetch(origin + rest + query, {
+      const origins = dpOriginsOf(store.listSources())
+      const response = await fetchDp(new URL(rest + query, origin), {
+        origins,
+        maxBytes: 32 * 1024 * 1024,
         headers: {
           'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36',
           referer: origin + '/',
           accept: req.headers?.accept || '*/*',
         },
-        signal: AbortSignal.timeout(20000),
       })
-      const buffer = Buffer.from(await response.arrayBuffer())
-      const type = response.headers.get('content-type') || 'application/octet-stream'
-      return reply.code(response.status).type(type).send(buffer)
+      return reply.code(response.status).type(response.contentType).send(response.buffer)
     } catch (error) {
-      return reply.code(502).send(`代理失败：${error.message}`)
+      const status = error.message === '不允许的书源地址' ? 403 : 502
+      return reply.code(status).send(status === 403 ? error.message : `代理失败：${error.message}`)
     }
   })
 
@@ -1655,23 +1778,7 @@ async function primeBook(book) {
 
   app.get('/reader3/getBookSources', async () => ok(store.listSources().map(sanitizeSource)))
 
-  /** 解析书源内置线路表（如胖虎的 QD_FIXED），并测速 */
-  const sourceLinesOf = (source) => {
-    const html = String(source?.html || '')
-    const lines = []
-    const fixed = /QD_FIXED\s*=\s*\[([\s\S]*?)\]\s*\.filter/.exec(html)?.[1] || ''
-    for (const match of fixed.matchAll(/\{\s*name:\s*["']([^"']+)["']\s*,\s*url:\s*["']([^"']+)["']\s*\}/g)) {
-      const name = match[1].trim()
-      const url = match[2].trim().replace(/\/$/, '')
-      if (/^https?:\/\//i.test(url) && !lines.some((line) => line.url === url)) lines.push({ name, url })
-    }
-    if (!lines.length) {
-      const main = /var\s+API\s*=\s*["']([^"']+)["']/.exec(html)?.[1]
-      if (main) lines.push({ name: '主线路', url: main.replace(/\/$/, '') })
-    }
-    return lines
-  }
-
+  /** 书源线路列表与测速 */
   app.get('/reader3/getSourceLines', async (req) => {
     const source = store.getSource(String(req.query?.bookSourceUrl || ''))
     if (!source) return fail('书源不存在')

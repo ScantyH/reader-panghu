@@ -37,10 +37,10 @@ CREATE TABLE IF NOT EXISTS users (
   created_at INTEGER NOT NULL,
   book_limit INTEGER NOT NULL DEFAULT 0,
   source_limit INTEGER NOT NULL DEFAULT 0,
-  allow_webdav INTEGER NOT NULL DEFAULT 1,
-  allow_warehouse INTEGER NOT NULL DEFAULT 1,
-  allow_edit_sources INTEGER NOT NULL DEFAULT 1,
-  allow_edit_rss INTEGER NOT NULL DEFAULT 1,
+  allow_webdav INTEGER NOT NULL DEFAULT 0,
+  allow_warehouse INTEGER NOT NULL DEFAULT 0,
+  allow_edit_sources INTEGER NOT NULL DEFAULT 0,
+  allow_edit_rss INTEGER NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT '',
   sort_order INTEGER NOT NULL DEFAULT 0,
   avatar TEXT NOT NULL DEFAULT ''
@@ -167,14 +167,14 @@ export function openDatabase(file) {
   } catch {
     /* 已存在 */
   }
-  // 老库补齐子账号配额与权限列；0 表示不限，1 表示允许
+  // 老库补齐子账号配额与权限列；配额 0 表示不限，开关默认关（最小权限，管理员按需放开）
   for (const [column, ddl] of [
     ['book_limit', 'INTEGER NOT NULL DEFAULT 0'],
     ['source_limit', 'INTEGER NOT NULL DEFAULT 0'],
-    ['allow_webdav', 'INTEGER NOT NULL DEFAULT 1'],
-    ['allow_warehouse', 'INTEGER NOT NULL DEFAULT 1'],
-    ['allow_edit_sources', 'INTEGER NOT NULL DEFAULT 1'],
-    ['allow_edit_rss', 'INTEGER NOT NULL DEFAULT 1'],
+    ['allow_webdav', 'INTEGER NOT NULL DEFAULT 0'],
+    ['allow_warehouse', 'INTEGER NOT NULL DEFAULT 0'],
+    ['allow_edit_sources', 'INTEGER NOT NULL DEFAULT 0'],
+    ['allow_edit_rss', 'INTEGER NOT NULL DEFAULT 0'],
     ['note', "TEXT NOT NULL DEFAULT ''"],
     ['sort_order', 'INTEGER NOT NULL DEFAULT 0'],
     ['avatar', "TEXT NOT NULL DEFAULT ''"],
@@ -639,6 +639,14 @@ class Store {
       .prepare('INSERT INTO users (username, password, role, created_at, sort_order) VALUES (?, ?, ?, ?, ?)')
       .run(String(username), password, String(role), Date.now(), Number(nextOrder) || 0)
     return { id: Number(result.lastInsertRowid), username, role }
+  }
+
+  /** 首次注册时把默认账号改名、设密码并提为管理员，继承单用户时期的数据 */
+  claimDefaultUser(username, password) {
+    this.db
+      .prepare("UPDATE users SET username = ?, password = ?, role = 'admin' WHERE id = ?")
+      .run(String(username), password, DEFAULT_USER_ID)
+    return { id: DEFAULT_USER_ID, username, role: 'admin' }
   }
 
   setUserRole(userId, role) {

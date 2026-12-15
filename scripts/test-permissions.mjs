@@ -29,6 +29,7 @@ const start = async () => {
       PORT: String(port),
       DATA_DIR: dataDir,
       LOG_LEVEL: 'warn',
+      ALLOW_OPEN_REGISTRATION: '1',
       ADMIN_USERNAME: 'admin',
       ADMIN_PASSWORD: 'secret123',
     },

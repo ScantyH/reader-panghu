@@ -5,8 +5,10 @@
  * 与四个功能开关约束（0/1 存库，这里统一转布尔和整数名额）。
  */
 
-export const permissionOf = (user) => {
-  const admin = user?.role === 'admin'
+export const permissionOf = (user, { singleUser = false } = {}) => {
+  // 单用户模式（尚无带密码账号）下使用者即主人，等效管理员；
+  // 否则新装实例的默认账号会因最小权限默认值连编辑书源都做不了。
+  const admin = user?.role === 'admin' || singleUser
   const allow = (value) => admin || Number(value) !== 0
   return {
     admin,
@@ -20,7 +22,9 @@ export const permissionOf = (user) => {
 }
 
 export const permissionsFor = (store, req) =>
-  permissionOf(store.getUserById(Number(req?.userId) || 1) || {})
+  permissionOf(store.getUserById(Number(req?.userId) || 1) || {}, {
+    singleUser: !store.listUsers().some((user) => Boolean(user.password)),
+  })
 
 /** 返回空字符串表示还能加；否则是可直接给前端的错误文案。 */
 export const bookQuotaError = (store, req, extra = 1) => {

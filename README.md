@@ -58,6 +58,7 @@ PORT=18080 DATA_DIR=./data node apps/server/src/index.js
 | `DATA_DIR` | 数据目录（SQLite、书仓） | `./data` |
 | `LIBRARY_DIR` | 书仓根目录 | `$DATA_DIR/library` |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 启动时创建/提权管理员 | 无 |
+| `ALLOW_OPEN_REGISTRATION` | `1` 时开放自助注册（新账号最小权限）；默认关闭，仅首次注册的账号可自助创建并成为管理员 | 无 |
 | `SOURCE_TIMEOUT_MS` | 书源请求超时 | `30000` |
 | `RSS_REFRESH_MINUTES` | RSS 刷新间隔 | `30` |
 | `CHAPTER_CHECK_RUNS_PER_DAY` | 每 24 小时随机检查章节更新的次数，0 关闭 | `18` |
@@ -85,7 +86,7 @@ docker run -d \
 docker compose up -d
 ```
 
-默认监听 `18080`，数据保存在当前目录的 `./data`。打开 `http://127.0.0.1:18080` 即可使用；第一个注册的账号会成为管理员，也可以在 compose 里用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 指定。
+默认监听 `18080`，数据保存在当前目录的 `./data`。打开 `http://127.0.0.1:18080` 即可使用；第一个注册的账号会成为管理员，也可以在 compose 里用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 指定；之后默认关闭自助注册，子账号由管理员在设置里创建（确需开放注册时设置 `ALLOW_OPEN_REGISTRATION=1`，新账号为最小权限）。
 
 > 镜像同时支持 `linux/amd64`（x86_64）和 `linux/arm64`（ARM）。
 

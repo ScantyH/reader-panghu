@@ -5,7 +5,7 @@
  * 用户可以在界面里新建分类、把书放进去，再一键导入书架。
  */
 
-import { mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { basename, join, normalize, relative, resolve } from 'node:path'
 import { parseLocalBook } from './local-book.js'
@@ -29,11 +29,32 @@ export function registerWarehouse(app, { store, dataDir }) {
   const warehouseBlocked = (req) =>
     permissionsFor(store, req).allowWarehouse ? '' : '当前账号没有使用书仓的权限，请联系管理员'
 
+  /**
+   * 书仓是全局共享目录：有书仓权限的账号可浏览/导入，但上传、删除、建分类、
+   * 排序这类会改动共享文件的写操作只允许管理员。单用户模式（尚无带密码
+   * 账号）下使用者即主人，视为管理员，避免把自己锁在外面。
+   */
+  const warehouseWriteBlocked = (req) => {
+    const blocked = warehouseBlocked(req)
+    if (blocked) return blocked
+    const singleUser = !store.listUsers().some((user) => Boolean(user.password))
+    return singleUser || permissionsFor(store, req).admin
+      ? ''
+      : '书仓写操作（上传/删除/建分类）仅管理员可做'
+  }
+
   /** 把用户传的相对路径限制在书仓根目录内 */
   const safePath = (input) => {
     const target = resolve(root, normalize(String(input || '.')))
     const rel = relative(root, target)
     if (rel.startsWith('..') || rel.includes(':')) throw new Error('路径越界')
+    // 符号链接也不能把书仓路径带到根目录之外
+    if (existsSync(target)) {
+      const realRoot = realpathSync(root)
+      const realTarget = realpathSync(target)
+      const realRel = relative(realRoot, realTarget)
+      if (realRel.startsWith('..')) throw new Error('路径越界')
+    }
     return { target, rel: rel.split('\\').join('/') }
   }
 
@@ -137,14 +158,14 @@ export function registerWarehouse(app, { store, dataDir }) {
     const blocked = warehouseBlocked(req)
     if (blocked) return fail(blocked)
     try {
-      return ok({ ...listDir(String(req.query?.path || '')), root })
+      return ok(listDir(String(req.query?.path || '')))
     } catch (error) {
       return fail(error.message)
     }
   })
 
   app.post('/reader3/warehouse/reorder', async (req) => {
-    const blocked = warehouseBlocked(req)
+    const blocked = warehouseWriteBlocked(req)
     if (blocked) return fail(blocked)
     const { target, rel } = safePath(String(req.body?.path || ''))
     if (!existsSync(target)) return fail('目录不存在')
@@ -157,7 +178,7 @@ export function registerWarehouse(app, { store, dataDir }) {
   })
 
   app.post('/reader3/warehouse/mkdir', async (req) => {
-    const blocked = warehouseBlocked(req)
+    const blocked = warehouseWriteBlocked(req)
     if (blocked) return fail(blocked)
     const parent = String(req.body?.path || '')
     const name = String(req.body?.name || '').trim()
@@ -251,21 +272,30 @@ export function registerWarehouse(app, { store, dataDir }) {
   })
 
   app.post('/reader3/warehouse/upload', async (req) => {
-    const blocked = warehouseBlocked(req)
+    const blocked = warehouseWriteBlocked(req)
     if (blocked) return fail(blocked)
     const part = await req.file?.()
     if (!part) return fail('缺少文件')
     const dirPath = String(req.query?.path || '')
-    const { target } = safePath(dirPath)
-    mkdirSync(target, { recursive: true })
+    const { target, rel } = safePath(dirPath)
+    if (rel && rel.includes('/')) return fail('只能上传到书仓根目录或一级分类')
     const filename = basename(part.filename || 'book.txt')
+    if (!BOOK_EXT.test(filename) || filename.startsWith('.')) return fail('只允许上传书籍文件（txt/epub/docx/mobi/azw/azw3/pdf）')
+    mkdirSync(target, { recursive: true })
+    const destination = join(target, filename)
+    // 不静默覆盖已有文件；wx 让存在性检查与写入原子完成
     const buffer = Buffer.from(await part.toBuffer())
-    writeFileSync(join(target, filename), buffer)
+    try {
+      writeFileSync(destination, buffer, { flag: 'wx' })
+    } catch (error) {
+      if (error.code === 'EEXIST') return fail('同名文件已存在，请先改名或删除旧文件')
+      throw error
+    }
     return ok({ uploaded: filename, size: buffer.length })
   })
 
   app.post('/reader3/warehouse/delete', async (req) => {
-    const blocked = warehouseBlocked(req)
+    const blocked = warehouseWriteBlocked(req)
     if (blocked) return fail(blocked)
     try {
     const filePath = String(req.body?.path || '')
@@ -274,10 +304,12 @@ export function registerWarehouse(app, { store, dataDir }) {
     if (!existsSync(target)) return fail('不存在')
     const stat = statSync(target)
     if (stat.isDirectory()) {
-      // 只允许删除空目录，避免误删整仓
+      // 只允许删除空目录，避免误删整仓；书仓根目录本身不可删
+      if (!safePath(filePath).rel) return fail('不能删除书仓根目录')
       if (readdirSync(target).length) return fail('目录不为空，请先清空里面的书')
       rmdirSync(target)
     } else {
+      if (!BOOK_EXT.test(target)) return fail('只能删除书籍文件')
       unlinkSync(target)
     }
     return ok({ deleted: filePath })
