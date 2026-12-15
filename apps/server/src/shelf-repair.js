@@ -12,6 +12,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { normalizeChapterTitle } from './chapter-title.js'
 import { parseLocalBook } from './local-book.js'
+import { runWithUser } from './db.js'
 
 export const SHELF_REPAIR_VERSION = '2.0.4'
 
@@ -68,8 +69,8 @@ const saveChapters = (store, book, chapters, userId) => {
     index,
     content: chapter.text || '',
   }))
-  store.saveChapters(book.bookUrl, book.origin, entries.map(({ content, ...rest }) => rest))
-  store.saveChapters(`${book.bookUrl}#content`, book.origin, entries)
+  store.saveChapters(book.bookUrl, book.origin, entries.map(({ content, ...rest }) => rest), userId)
+  store.saveChapters(`${book.bookUrl}#content`, book.origin, entries, userId)
   return entries
 }
 
@@ -84,7 +85,7 @@ async function repairLocalBook({ store, dataDir, book, userId }) {
   }
   const next = (parsed.chapters || []).filter((chapter) => String(chapter.text || '').trim())
   if (!next.length) return false
-  const old = store.getChapters(book.bookUrl, book.origin) || []
+  const old = store.getChapters(book.bookUrl, book.origin, userId) || []
   if (titlesEqual(old, next)) {
     // 目录没变，只同步书仓分类等元数据
     const patch = {}
@@ -113,10 +114,10 @@ async function repairLocalBook({ store, dataDir, book, userId }) {
 
 async function repairNetworkBook({ store, withRuntime, book, userId }) {
   const patch = {}
-  const source = store.getSource(book.origin)
+  const source = store.getSource(book.origin, userId)
   if (source?.bookSourceName && source.bookSourceName !== book.originName) patch.originName = source.bookSourceName
 
-  const old = store.getChapters(book.bookUrl, book.origin) || []
+  const old = store.getChapters(book.bookUrl, book.origin, userId) || []
   try {
     const fetched = await Promise.race([
       withRuntime(book.origin, (runtime) => runtime.chapter(book.tocUrl || book.bookUrl)),
@@ -140,7 +141,7 @@ async function repairNetworkBook({ store, withRuntime, book, userId }) {
         title: normalizeChapterTitle(chapter.title) || `第${index + 1}章`,
         index,
       }))
-      store.saveChapters(book.bookUrl, book.origin, entries)
+      store.saveChapters(book.bookUrl, book.origin, entries, userId)
       patch.totalChapterNum = entries.length
       patch.latestChapterTitle = entries.at(-1)?.title || book.latestChapterTitle || ''
       const index = remapProgress(book, old, entries)
@@ -180,7 +181,7 @@ export async function reparseBookToc({ store, dataDir, bookUrl, userId }) {
   const parsed = parseLocalBook(new Uint8Array(readFileSync(source)), source.split(/[\\/]/).pop())
   const next = (parsed.chapters || []).filter((chapter) => String(chapter.text || '').trim())
   if (!next.length) throw new Error('没有识别到任何章节')
-  const old = store.getChapters(book.bookUrl, book.origin) || []
+  const old = store.getChapters(book.bookUrl, book.origin, userId) || []
   const entries = saveChapters(store, book, next, userId)
   const index = remapProgress(book, old, entries)
   const patch = {
@@ -221,11 +222,14 @@ export function scheduleShelfRepair({ app, store, dataDir, withRuntime }) {
         for (const book of books) {
           if (cancelled) return
           try {
-            if (/^local:\/\/(txt|epub|docx|mobi|pdf)$/i.test(String(book.origin || ''))) {
-              if (await repairLocalBook({ store, dataDir, book, userId: user.id })) localFixed += 1
-            } else {
-              if (await repairNetworkBook({ store, withRuntime, book, userId: user.id })) networkChecked += 1
-            }
+            // 后台无请求上下文：显式带用户，书源/缓存都按该用户隔离
+            await runWithUser(user.id, async () => {
+              if (/^local:\/\/(txt|epub|docx|mobi|pdf)$/i.test(String(book.origin || ''))) {
+                if (await repairLocalBook({ store, dataDir, book, userId: user.id })) localFixed += 1
+              } else {
+                if (await repairNetworkBook({ store, withRuntime, book, userId: user.id })) networkChecked += 1
+              }
+            })
           } catch (error) {
             app.log.warn(`[repair] ${book.name || book.bookUrl}: ${error.message}`)
           }

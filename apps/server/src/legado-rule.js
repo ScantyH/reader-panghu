@@ -7,8 +7,7 @@
  * 支持的取值：text / textNodes / ownText / html / outerHtml / href / src /
  * content / 任意属性名。以 `$.` 或 `$[` 开头按 JSONPath 处理。
  *
- * 不支持：`@js:`（需要 JS 沙箱与 java.* API）、`@put:`/`@get:` 变量、
- * `<js>` 块。遇到时抛出明确错误，不猜测。
+ * `@js:` / `<js>` 块走 js-sandbox 隔离子进程异步执行（不阻塞事件循环）。
  */
 
 import xpath from 'xpath'
@@ -285,9 +284,9 @@ function applyCss(doc, parsed) {
  * @param {Document} [options.doc]  HTML 文档
  * @param {unknown}  [options.json] JSON 数据
  * @param {string}   options.rule   规则文本
- * @returns {string}
+ * @returns {Promise<string>}
  */
-export function evaluateRule({ doc, json, rule, context }) {
+export async function evaluateRule({ doc, json, rule, context }) {
   const alternatives = String(rule ?? '').split('||')
   for (const alternative of alternatives) {
     const parts = alternative.split('&&')
@@ -296,8 +295,8 @@ export function evaluateRule({ doc, json, rule, context }) {
       const parsed = parseRule(part)
       let value = ''
       if (parsed.kind === 'js') {
-        const base = parsed.prefix ? evaluateRule({ doc, json, rule: parsed.prefix, context }) : (context?.lastValue ?? '')
-        value = runSourceJs(parsed.code, {
+        const base = parsed.prefix ? await evaluateRule({ doc, json, rule: parsed.prefix, context }) : (context?.lastValue ?? '')
+        value = await runSourceJs(parsed.code, {
           result: base,
           baseUrl: context?.baseUrl || '',
           vars: context?.vars || {},
@@ -315,7 +314,7 @@ export function evaluateRule({ doc, json, rule, context }) {
         const body = parsed.raw.trim()
         const match = /^\{([^:}]+):([\s\S]*)\}$/.exec(body)
         if (match && context?.vars) {
-          const inner = evaluateRule({ doc, json, rule: match[2], context })
+          const inner = await evaluateRule({ doc, json, rule: match[2], context })
           context.vars[match[1].trim()] = inner
         }
         values.push('')

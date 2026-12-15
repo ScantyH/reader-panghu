@@ -23,6 +23,7 @@ import { extractPdfText } from './pdf.js'
 import { writeDefaultCover } from './default-cover.js'
 import { splitPlainTextChapters } from './chapter-title.js'
 import { bookQuotaError, permissionsFor } from './user-perms.js'
+import { currentUserId, runWithUser } from './db.js'
 
 const ok = (data) => ({ isSuccess: true, errorMsg: '', data })
 const fail = (errorMsg, data = null) => ({ isSuccess: false, errorMsg, data })
@@ -555,8 +556,8 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
   const RSS_TTL_MS = Number(process.env.RSS_TTL_MINUTES || 15) * 60 * 1000
 
   /** 拉取并解析一个订阅源，结果写入缓存。 */
-  async function fetchRssArticles(sourceUrl) {
-    const known = store.listRssSources().find((item) => item.sourceUrl === sourceUrl)
+  async function fetchRssArticles(sourceUrl, userId = currentUserId()) {
+    const known = store.listRssSources(userId).find((item) => item.sourceUrl === sourceUrl)
     const response = await fetch(sourceUrl, { headers: { 'user-agent': 'reader-panghu' } })
     if (!response.ok) throw new Error(`订阅源返回 HTTP ${response.status}`)
     const feed = parseFeed(await response.text())
@@ -565,21 +566,27 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
       origin: sourceUrl,
       sourceName: known?.sourceName || feed.title,
     }))
-    store.saveCachedRss(sourceUrl, articles)
+    store.saveCachedRss(sourceUrl, articles, userId)
     return { first: articles, second: null, title: feed.title }
   }
 
-  /** 供后台定时任务调用：刷新全部订阅源，返回成功/失败数量。 */
-  app.readerPanghuRefreshRss = async () => {
-    const sources = store.listRssSources()
+  /**
+   * 刷新订阅源并写各自用户的文章缓存。
+   * 传 userId 只刷该用户（接口调用）；不传刷全部用户（后台定时，
+   * 此前无用户上下文只刷默认用户，其他用户订阅永不自动刷新）。
+   */
+  app.readerPanghuRefreshRss = async (userId = null) => {
+    const userIds = userId ? [userId] : store.listUsers().map((user) => user.id)
     let refreshed = 0
     const failed = []
-    for (const source of sources) {
-      try {
-        await fetchRssArticles(source.sourceUrl)
-        refreshed += 1
-      } catch (error) {
-        failed.push({ sourceUrl: source.sourceUrl, error: error.message })
+    for (const uid of userIds) {
+      for (const source of store.listRssSources(uid)) {
+        try {
+          await runWithUser(uid, () => fetchRssArticles(source.sourceUrl, uid))
+          refreshed += 1
+        } catch (error) {
+          failed.push({ sourceUrl: source.sourceUrl, error: error.message })
+        }
       }
     }
     return { refreshed, failed }
@@ -603,7 +610,7 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
     }
   })
 
-  app.post('/reader3/refreshRss', async () => ok(await app.readerPanghuRefreshRss()))
+  app.post('/reader3/refreshRss', async (req) => ok(await app.readerPanghuRefreshRss(req.userId ?? currentUserId())))
   /** 抓取文章正文并转成纯文本。 */
   app.post('/reader3/getRssContent', async (req) => {
     const link = String(req.body?.link || req.body?.url || '')
@@ -825,6 +832,9 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
     reply.raw.end()
   })
 
-  /** Anything else: a real error, so the UI can say what is missing. */
-  app.all('/reader3/*', async (req) => fail(`接口尚未实现：${req.url}`))
+  /**
+   * 未实现路由回真 404（信封不变）：iOS 靠 HTTP 404 判断老后端缺端点并
+   * 回退旧接口，此前回 200+isSuccess:false 会吞掉回退、契约断裂。
+   */
+  app.all('/reader3/*', async (req, reply) => reply.code(404).send(fail(`接口尚未实现：${req.url}`)))
 }

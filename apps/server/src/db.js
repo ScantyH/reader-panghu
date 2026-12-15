@@ -78,20 +78,22 @@ CREATE TABLE IF NOT EXISTS books (
 );
 
 CREATE TABLE IF NOT EXISTS chapters (
+  user_id INTEGER NOT NULL,
   book_url TEXT NOT NULL,
   origin TEXT NOT NULL,
   json TEXT NOT NULL,
   cached_at INTEGER NOT NULL,
-  PRIMARY KEY (book_url, origin)
+  PRIMARY KEY (user_id, book_url, origin)
 );
 
 CREATE TABLE IF NOT EXISTS chapter_text (
+  user_id INTEGER NOT NULL,
   book_url TEXT NOT NULL,
   origin TEXT NOT NULL,
   chapter_url TEXT NOT NULL,
   content TEXT NOT NULL,
   cached_at INTEGER NOT NULL,
-  PRIMARY KEY (book_url, chapter_url)
+  PRIMARY KEY (user_id, book_url, chapter_url)
 );
 
 CREATE TABLE IF NOT EXISTS rss_sources (
@@ -103,9 +105,11 @@ CREATE TABLE IF NOT EXISTS rss_sources (
 );
 
 CREATE TABLE IF NOT EXISTS rss_articles (
-  source_url TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  source_url TEXT NOT NULL,
   json TEXT NOT NULL,
-  fetched_at INTEGER NOT NULL
+  fetched_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, source_url)
 );
 
 CREATE TABLE IF NOT EXISTS book_groups (
@@ -149,12 +153,94 @@ CREATE INDEX IF NOT EXISTS idx_sources_user ON book_sources (user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions (created_at);
 `
 
+/**
+ * 缓存表按用户隔离迁移（目录/正文/RSS 文章此前无 user_id，多用户共用
+ * 同一 bookUrl 时删书/清缓存/删账号会串删他人缓存）。
+ * 存量行按归属复制：chapters/chapter_text 复制给每个拥有该书的用户
+ * （chapter_text 的 book_url 是 `origin|bookUrl` 复合键，剥掉 origin 前缀
+ * 再匹配；本地书 `#content` 目录剥掉后缀匹配），rss_articles 复制给每个
+ * 订阅该源的用户；无人认领的行归默认用户（单用户时期数据不丢）。
+ * 幂等：已有 user_id 列直接跳过。整个迁移一个事务。
+ */
+function migrateCacheTablesToPerUser(db) {
+  const hasColumn = (table, column) =>
+    db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column)
+  const pending = ['chapters', 'chapter_text', 'rss_articles'].filter((table) => !hasColumn(table, 'user_id'))
+  if (!pending.length) return
+  db.exec('BEGIN')
+  try {
+    if (pending.includes('chapters')) {
+      db.exec(`
+        CREATE TABLE chapters_new (
+          user_id INTEGER NOT NULL, book_url TEXT NOT NULL, origin TEXT NOT NULL,
+          json TEXT NOT NULL, cached_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, book_url, origin)
+        );
+        INSERT OR IGNORE INTO chapters_new (user_id, book_url, origin, json, cached_at)
+          SELECT b.user_id, c.book_url, c.origin, c.json, c.cached_at
+            FROM chapters c JOIN books b
+              ON b.book_url = CASE WHEN c.book_url LIKE '%#content'
+                                    THEN substr(c.book_url, 1, length(c.book_url) - 8)
+                                    ELSE c.book_url END;
+        INSERT OR IGNORE INTO chapters_new (user_id, book_url, origin, json, cached_at)
+          SELECT ${DEFAULT_USER_ID}, c.book_url, c.origin, c.json, c.cached_at FROM chapters c
+           WHERE NOT EXISTS (SELECT 1 FROM books b WHERE b.book_url =
+             CASE WHEN c.book_url LIKE '%#content' THEN substr(c.book_url, 1, length(c.book_url) - 8)
+                  ELSE c.book_url END);
+        DROP TABLE chapters;
+        ALTER TABLE chapters_new RENAME TO chapters;
+      `)
+    }
+    if (pending.includes('chapter_text')) {
+      db.exec(`
+        CREATE TABLE chapter_text_new (
+          user_id INTEGER NOT NULL, book_url TEXT NOT NULL, origin TEXT NOT NULL,
+          chapter_url TEXT NOT NULL, content TEXT NOT NULL, cached_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, book_url, chapter_url)
+        );
+        INSERT OR IGNORE INTO chapter_text_new (user_id, book_url, origin, chapter_url, content, cached_at)
+          SELECT b.user_id, t.book_url, t.origin, t.chapter_url, t.content, t.cached_at
+            FROM chapter_text t JOIN books b
+              ON t.book_url = b.origin || '|' || b.book_url OR t.book_url = b.book_url;
+        INSERT OR IGNORE INTO chapter_text_new (user_id, book_url, origin, chapter_url, content, cached_at)
+          SELECT ${DEFAULT_USER_ID}, t.book_url, t.origin, t.chapter_url, t.content, t.cached_at FROM chapter_text t
+           WHERE NOT EXISTS (SELECT 1 FROM books b
+                              WHERE t.book_url = b.origin || '|' || b.book_url OR t.book_url = b.book_url);
+        DROP TABLE chapter_text;
+        ALTER TABLE chapter_text_new RENAME TO chapter_text;
+      `)
+    }
+    if (pending.includes('rss_articles')) {
+      db.exec(`
+        CREATE TABLE rss_articles_new (
+          user_id INTEGER NOT NULL, source_url TEXT NOT NULL,
+          json TEXT NOT NULL, fetched_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, source_url)
+        );
+        INSERT OR IGNORE INTO rss_articles_new (user_id, source_url, json, fetched_at)
+          SELECT r.user_id, a.source_url, a.json, a.fetched_at
+            FROM rss_articles a JOIN rss_sources r ON r.source_url = a.source_url;
+        INSERT OR IGNORE INTO rss_articles_new (user_id, source_url, json, fetched_at)
+          SELECT ${DEFAULT_USER_ID}, a.source_url, a.json, a.fetched_at FROM rss_articles a
+           WHERE NOT EXISTS (SELECT 1 FROM rss_sources r WHERE r.source_url = a.source_url);
+        DROP TABLE rss_articles;
+        ALTER TABLE rss_articles_new RENAME TO rss_articles;
+      `)
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
 export function openDatabase(file) {
   if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true })
   const db = new DatabaseSync(file)
   db.exec('PRAGMA journal_mode = WAL;')
   db.exec('PRAGMA foreign_keys = ON;')
   db.exec(SCHEMA)
+  migrateCacheTablesToPerUser(db)
   // 老库补 role 列（多用户之前建的库没有这一列）
   try {
     db.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
@@ -382,8 +468,33 @@ class Store {
 
   deleteBook(bookUrl, userId = currentUserId()) {
     const result = this.db.prepare('DELETE FROM books WHERE user_id = ? AND book_url = ?').run(userId, bookUrl)
-    this.db.prepare('DELETE FROM chapters WHERE book_url = ?').run(bookUrl)
+    // 只删本人的目录/本地正文缓存，他人同 bookUrl 的缓存不受影响
+    this.db.prepare('DELETE FROM chapters WHERE user_id = ? AND book_url IN (?, ?)').run(userId, bookUrl, `${bookUrl}#content`)
     return result.changes > 0
+  }
+
+  /** 批量移组（单事务）：返回 {moved, notFound, groupId}，找不到的不报错。 */
+  saveBookGroupIds(bookUrls, groupId, userId = currentUserId()) {
+    const gid = Number(groupId) || 0
+    const urls = [...new Set((Array.isArray(bookUrls) ? bookUrls : []).map((url) => String(url ?? '')).filter(Boolean))]
+    const movedBooks = []
+    const notFound = []
+    this.db.exec('BEGIN')
+    try {
+      for (const url of urls) {
+        const book = this.getBook(url, userId)
+        if (!book) {
+          notFound.push(url)
+          continue
+        }
+        movedBooks.push(this.saveBook({ ...book, group: gid }, userId))
+      }
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+    return { moved: movedBooks.length, notFound, groupId: gid, books: movedBooks }
   }
 
   deleteBooks(urls, userId = currentUserId()) {
@@ -394,35 +505,46 @@ class Store {
 
   /* ----------------------------------------------------------------- chapters */
 
-  getChapters(bookUrl, origin) {
-    const row = this.db.prepare('SELECT json FROM chapters WHERE book_url = ? AND origin = ?').get(bookUrl, origin)
+  getChapters(bookUrl, origin, userId = currentUserId()) {
+    const row = this.db
+      .prepare('SELECT json FROM chapters WHERE user_id = ? AND book_url = ? AND origin = ?')
+      .get(userId, bookUrl, origin)
     return row ? JSON.parse(row.json) : null
   }
 
   /** 只取某一章的标题，避免为了书架显示而反序列化整本目录。 */
-  getChapterTitle(bookUrl, origin, index = 0) {
+  getChapterTitle(bookUrl, origin, index = 0, userId = currentUserId()) {
     const row = this.db
-      .prepare(`SELECT json_extract(json, '$[' || ? || '].title') AS title FROM chapters WHERE book_url = ? AND origin = ?`)
-      .get(String(Math.max(0, Math.floor(Number(index) || 0))), bookUrl, origin)
+      .prepare(
+        `SELECT json_extract(json, '$[' || ? || '].title') AS title FROM chapters
+          WHERE user_id = ? AND book_url = ? AND origin = ?`,
+      )
+      .get(String(Math.max(0, Math.floor(Number(index) || 0))), userId, bookUrl, origin)
     return row?.title ? String(row.title) : ''
   }
 
-  saveChapters(bookUrl, origin, chapters) {
+  saveChapters(bookUrl, origin, chapters, userId = currentUserId()) {
     this.db
       .prepare(
-        `INSERT INTO chapters (book_url, origin, json, cached_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT (book_url, origin) DO UPDATE SET json = excluded.json, cached_at = excluded.cached_at`,
+        `INSERT INTO chapters (user_id, book_url, origin, json, cached_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (user_id, book_url, origin) DO UPDATE SET json = excluded.json, cached_at = excluded.cached_at`,
       )
-      .run(bookUrl, origin, JSON.stringify(chapters), Date.now())
+      .run(userId, bookUrl, origin, JSON.stringify(chapters), Date.now())
     return chapters
   }
 
-  deleteChapters(bookUrl) {
-    return this.db.prepare('DELETE FROM chapters WHERE book_url = ?').run(bookUrl).changes
+  /** 只删本人的目录缓存；给了 origin 只删该源的（换源时别误删刚存的新目录）。 */
+  deleteChapters(bookUrl, userId = currentUserId(), origin = null) {
+    if (origin === null || origin === undefined) {
+      return this.db.prepare('DELETE FROM chapters WHERE user_id = ? AND book_url = ?').run(userId, bookUrl).changes
+    }
+    return this.db
+      .prepare('DELETE FROM chapters WHERE user_id = ? AND book_url = ? AND origin = ?')
+      .run(userId, bookUrl, String(origin)).changes
   }
 
-  countChapters(bookUrl, origin) {
-    const chapters = this.getChapters(bookUrl, origin)
+  countChapters(bookUrl, origin, userId = currentUserId()) {
+    const chapters = this.getChapters(bookUrl, origin, userId)
     return Array.isArray(chapters) ? chapters.length : 0
   }
 
@@ -448,50 +570,55 @@ class Store {
     let deleted = 0
     for (const url of urls) {
       deleted += this.db.prepare('DELETE FROM rss_sources WHERE user_id = ? AND source_url = ?').run(userId, String(url)).changes
+      // 删订阅连带删本人的文章缓存，他人同源缓存保留
+      this.db.prepare('DELETE FROM rss_articles WHERE user_id = ? AND source_url = ?').run(userId, String(url))
     }
     return deleted
   }
 
-  getCachedRss(sourceUrl) {
-    const row = this.db.prepare('SELECT json, fetched_at FROM rss_articles WHERE source_url = ?').get(String(sourceUrl))
+  getCachedRss(sourceUrl, userId = currentUserId()) {
+    const row = this.db
+      .prepare('SELECT json, fetched_at FROM rss_articles WHERE user_id = ? AND source_url = ?')
+      .get(userId, String(sourceUrl))
     return row ? { articles: JSON.parse(row.json), fetchedAt: row.fetched_at } : null
   }
 
-  saveCachedRss(sourceUrl, articles) {
+  saveCachedRss(sourceUrl, articles, userId = currentUserId()) {
     this.db
       .prepare(
-        `INSERT INTO rss_articles (source_url, json, fetched_at) VALUES (?, ?, ?)
-         ON CONFLICT (source_url) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at`,
+        `INSERT INTO rss_articles (user_id, source_url, json, fetched_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (user_id, source_url) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at`,
       )
-      .run(String(sourceUrl), JSON.stringify(articles), Date.now())
+      .run(userId, String(sourceUrl), JSON.stringify(articles), Date.now())
     return articles
   }
 
   /* -------------------------------------------------------- chapter caching */
 
-  getChapterText(bookUrl, chapterUrl) {
+  getChapterText(bookUrl, chapterUrl, userId = currentUserId()) {
     const row = this.db
-      .prepare('SELECT content FROM chapter_text WHERE book_url = ? AND chapter_url = ?')
-      .get(bookUrl, chapterUrl)
+      .prepare('SELECT content FROM chapter_text WHERE user_id = ? AND book_url = ? AND chapter_url = ?')
+      .get(userId, bookUrl, chapterUrl)
     return row ? row.content : null
   }
 
-  saveChapterText(bookUrl, origin, chapterUrl, content) {
+  saveChapterText(bookUrl, origin, chapterUrl, content, userId = currentUserId()) {
     this.db
       .prepare(
-        `INSERT INTO chapter_text (book_url, origin, chapter_url, content, cached_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (book_url, chapter_url) DO UPDATE SET content = excluded.content, cached_at = excluded.cached_at`,
+        `INSERT INTO chapter_text (user_id, book_url, origin, chapter_url, content, cached_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (user_id, book_url, chapter_url)
+         DO UPDATE SET origin = excluded.origin, content = excluded.content, cached_at = excluded.cached_at`,
       )
-      .run(bookUrl, origin, chapterUrl, content, Date.now())
+      .run(userId, bookUrl, origin, chapterUrl, content, Date.now())
     return content
   }
 
-  countChapterTexts(bookUrl) {
-    return this.db.prepare('SELECT COUNT(*) AS n FROM chapter_text WHERE book_url = ?').get(bookUrl).n
+  countChapterTexts(bookUrl, userId = currentUserId()) {
+    return this.db.prepare('SELECT COUNT(*) AS n FROM chapter_text WHERE user_id = ? AND book_url = ?').get(userId, bookUrl).n
   }
 
-  clearChapterTexts(bookUrl) {
-    return this.db.prepare('DELETE FROM chapter_text WHERE book_url = ?').run(bookUrl).changes
+  clearChapterTexts(bookUrl, userId = currentUserId()) {
+    return this.db.prepare('DELETE FROM chapter_text WHERE user_id = ? AND book_url = ?').run(userId, bookUrl).changes
   }
 
   /* ------------------------------------------------------------------- groups */
@@ -517,7 +644,22 @@ class Store {
   }
 
   deleteGroup(groupId, userId = currentUserId()) {
-    return this.db.prepare('DELETE FROM book_groups WHERE user_id = ? AND group_id = ?').run(userId, Number(groupId)).changes > 0
+    const gid = Number(groupId)
+    this.db.exec('BEGIN')
+    try {
+      const deleted = this.db.prepare('DELETE FROM book_groups WHERE user_id = ? AND group_id = ?').run(userId, gid).changes > 0
+      // 组内书移回未分组（group=0），不留孤儿 group 字段
+      if (deleted && gid !== 0) {
+        for (const book of this.listBooks(userId)) {
+          if (Number(book.group) === gid) this.saveBook({ ...book, group: 0 }, userId)
+        }
+      }
+      this.db.exec('COMMIT')
+      return deleted
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   /** 书架分组手动排序：按给定 groupId 顺序写 order_no。 */
@@ -541,10 +683,26 @@ class Store {
     return rows.map((row) => ({ ...JSON.parse(row.json), id: row.id }))
   }
 
+  /** 按 (user_id, book_url, chapterIndex) upsert：同章重复保存只留一条。 */
   saveBookmark(bookmark, userId = currentUserId()) {
+    const bookUrl = String(bookmark?.bookUrl ?? '')
+    const chapterIndex = Number(bookmark?.chapterIndex)
+    if (bookUrl && Number.isFinite(chapterIndex)) {
+      const existing = this.db
+        .prepare(
+          `SELECT id FROM bookmarks
+            WHERE user_id = ? AND book_url = ? AND json_extract(json, '$.chapterIndex') = ?
+            ORDER BY id LIMIT 1`,
+        )
+        .get(userId, bookUrl, chapterIndex)
+      if (existing) {
+        this.db.prepare('UPDATE bookmarks SET json = ? WHERE id = ?').run(JSON.stringify(bookmark || {}), existing.id)
+        return Number(existing.id)
+      }
+    }
     const result = this.db
       .prepare('INSERT INTO bookmarks (user_id, book_url, json) VALUES (?, ?, ?)')
-      .run(userId, String(bookmark?.bookUrl ?? ''), JSON.stringify(bookmark || {}))
+      .run(userId, bookUrl, JSON.stringify(bookmark || {}))
     return Number(result.lastInsertRowid)
   }
 
@@ -707,16 +865,17 @@ class Store {
     const id = Number(userId)
     if (!id) return false
     if (!this.getUserById(id)) return false
-    const books = this.db.prepare('SELECT book_url FROM books WHERE user_id = ?').all(id)
     this.db.exec('BEGIN')
     try {
-      for (const row of books) {
-        this.db.prepare('DELETE FROM chapters WHERE book_url = ?').run(row.book_url)
-        this.db.prepare('DELETE FROM chapter_text WHERE book_url = ?').run(row.book_url)
+      // 只删本人的缓存，他人同 bookUrl/同订阅源的缓存保留
+      for (const table of ['chapters', 'chapter_text', 'rss_articles']) {
+        this.db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(id)
       }
       for (const table of [
         'books',
         'book_sources',
+        'source_order',
+        'warehouse_order',
         'rss_sources',
         'book_groups',
         'bookmarks',

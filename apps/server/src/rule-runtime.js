@@ -6,7 +6,8 @@
  *
  * 覆盖：CSS 选择器链、JSONPath、`||` 兜底、`&&` 拼接、`##正则` 替换、
  * searchUrl 的 `{{key}}`/`{{page}}` 占位与 `,{json}` 选项（charset / method / body / headers）。
- * 不覆盖：`@js:` 等 JS 规则、登录态与验证码（遇到会明确报错）。
+ * `@js:` 规则经 js-sandbox 隔离子进程异步执行，不阻塞主进程事件循环。
+ * 不覆盖：登录态与验证码（遇到会明确报错）。
  */
 
 import { JSDOM, VirtualConsole } from 'jsdom'
@@ -94,9 +95,9 @@ export class RuleSourceRuntime {
     return new JSDOM(html, { url: this.origin || this.baseUrl, virtualConsole }).window.document
   }
 
-  #evaluate({ doc, json, rule, label, book = null }) {
+  async #evaluate({ doc, json, rule, label, book = null }) {
     try {
-      return evaluateRule({
+      return await evaluateRule({
         doc,
         json,
         rule,
@@ -120,22 +121,25 @@ export class RuleSourceRuntime {
     return this.#mapBooks(nodes, this.source.ruleSearch || {})
   }
 
-  /** 把一组节点按字段规则映射成书籍（搜索与探索共用） */
-  #mapBooks(nodes, rule) {
-    return nodes
-      .map((node) => ({
-        name: this.#evaluate({ doc: node, rule: rule.name, label: '书名' }),
-        author: this.#evaluate({ doc: node, rule: rule.author, label: '作者' }),
-        bookUrl: this.#absolute(this.#evaluate({ doc: node, rule: rule.bookUrl, label: '书籍地址' })),
-        coverUrl: this.#absolute(this.#evaluate({ doc: node, rule: rule.coverUrl, label: '封面' })),
-        intro: this.#evaluate({ doc: node, rule: rule.intro, label: '简介' }),
-        kind: this.#evaluate({ doc: node, rule: rule.kind, label: '分类' }),
-        latestChapterTitle: this.#evaluate({ doc: node, rule: rule.lastChapter, label: '最新章节' }),
-        wordCount: this.#evaluate({ doc: node, rule: rule.wordCount, label: '字数' }),
+  /** 把一组节点按字段规则映射成书籍（搜索与探索共用）；逐本顺序求值，变量顺序不变。 */
+  async #mapBooks(nodes, rule) {
+    const books = []
+    for (const node of nodes) {
+      const book = {
+        name: await this.#evaluate({ doc: node, rule: rule.name, label: '书名' }),
+        author: await this.#evaluate({ doc: node, rule: rule.author, label: '作者' }),
+        bookUrl: this.#absolute(await this.#evaluate({ doc: node, rule: rule.bookUrl, label: '书籍地址' })),
+        coverUrl: this.#absolute(await this.#evaluate({ doc: node, rule: rule.coverUrl, label: '封面' })),
+        intro: await this.#evaluate({ doc: node, rule: rule.intro, label: '简介' }),
+        kind: await this.#evaluate({ doc: node, rule: rule.kind, label: '分类' }),
+        latestChapterTitle: await this.#evaluate({ doc: node, rule: rule.lastChapter, label: '最新章节' }),
+        wordCount: await this.#evaluate({ doc: node, rule: rule.wordCount, label: '字数' }),
         tocUrl: '',
         type: 0,
-      }))
-      .filter((book) => book.name && book.bookUrl)
+      }
+      if (book.name && book.bookUrl) books.push(book)
+    }
+    return books
   }
 
   /** 公开取页，供探索与调试复用 */
@@ -169,7 +173,7 @@ export class RuleSourceRuntime {
         const doc = this.#dom(html)
         const rule = this.source.ruleSearch || {}
         const nodes = queryNodes({ doc, rule: rule.bookList })
-        result.parsed = { bookList: nodes.length, books: this.#mapBooks(nodes, rule).slice(0, 5) }
+        result.parsed = { bookList: nodes.length, books: (await this.#mapBooks(nodes, rule)).slice(0, 5) }
       } else if (stage === 'info') {
         result.request = this.#absolute(params.url || '')
         const html = await this.#fetch(result.request)
@@ -177,10 +181,10 @@ export class RuleSourceRuntime {
         const doc = this.#dom(html)
         const rule = this.source.ruleBookInfo || {}
         result.parsed = {
-          name: this.#evaluate({ doc, rule: rule.name, label: '书名' }),
-          author: this.#evaluate({ doc, rule: rule.author, label: '作者' }),
-          intro: this.#evaluate({ doc, rule: rule.intro, label: '简介' }).slice(0, 200),
-          tocUrl: this.#absolute(this.#evaluate({ doc, rule: rule.tocUrl, label: '目录地址' })),
+          name: await this.#evaluate({ doc, rule: rule.name, label: '书名' }),
+          author: await this.#evaluate({ doc, rule: rule.author, label: '作者' }),
+          intro: (await this.#evaluate({ doc, rule: rule.intro, label: '简介' })).slice(0, 200),
+          tocUrl: this.#absolute(await this.#evaluate({ doc, rule: rule.tocUrl, label: '目录地址' })),
         }
       } else if (stage === 'toc') {
         result.request = this.#absolute(params.url || '')
@@ -191,10 +195,12 @@ export class RuleSourceRuntime {
         const nodes = queryNodes({ doc, rule: rule.chapterList })
         result.parsed = {
           chapterList: nodes.length,
-          chapters: nodes.slice(0, 10).map((node) => ({
-            title: this.#evaluate({ doc: node, rule: rule.chapterName, label: '章节名' }),
-            url: this.#absolute(this.#evaluate({ doc: node, rule: rule.chapterUrl, label: '章节地址' })),
-          })),
+          chapters: await Promise.all(
+            nodes.slice(0, 10).map(async (node) => ({
+              title: await this.#evaluate({ doc: node, rule: rule.chapterName, label: '章节名' }),
+              url: this.#absolute(await this.#evaluate({ doc: node, rule: rule.chapterUrl, label: '章节地址' })),
+            })),
+          ),
         }
       } else if (stage === 'content') {
         result.request = this.#absolute(params.url || '')
@@ -202,7 +208,7 @@ export class RuleSourceRuntime {
         result.raw = html.slice(0, 4000)
         const doc = this.#dom(html)
         const rule = this.source.ruleContent || {}
-        const text = this.#evaluate({ doc, rule: rule.content, label: '正文' })
+        const text = await this.#evaluate({ doc, rule: rule.content, label: '正文' })
         result.parsed = { length: text.length, text: text.slice(0, 500) }
       } else {
         throw new Error(`未知阶段：${stage}`)
@@ -219,18 +225,18 @@ export class RuleSourceRuntime {
     const html = await this.#fetch(this.#absolute(bookUrl))
     const doc = this.#dom(html)
     const rule = this.source.ruleBookInfo || {}
-    const name = this.#evaluate({ doc, rule: rule.name, label: '书名' })
+    const name = await this.#evaluate({ doc, rule: rule.name, label: '书名' })
     const tocUrl = this.#absolute(
-      this.#evaluate({ doc, rule: rule.tocUrl, label: '目录地址' }) || bookUrl,
+      (await this.#evaluate({ doc, rule: rule.tocUrl, label: '目录地址' })) || bookUrl,
     )
     return {
       name,
-      author: this.#evaluate({ doc, rule: rule.author, label: '作者' }),
-      kind: this.#evaluate({ doc, rule: rule.kind, label: '分类' }),
-      intro: this.#evaluate({ doc, rule: rule.intro, label: '简介' }),
-      coverUrl: this.#absolute(this.#evaluate({ doc, rule: rule.coverUrl, label: '封面' })),
-      wordCount: this.#evaluate({ doc, rule: rule.wordCount, label: '字数' }),
-      latestChapterTitle: this.#evaluate({ doc, rule: rule.lastChapter, label: '最新章节' }),
+      author: await this.#evaluate({ doc, rule: rule.author, label: '作者' }),
+      kind: await this.#evaluate({ doc, rule: rule.kind, label: '分类' }),
+      intro: await this.#evaluate({ doc, rule: rule.intro, label: '简介' }),
+      coverUrl: this.#absolute(await this.#evaluate({ doc, rule: rule.coverUrl, label: '封面' })),
+      wordCount: await this.#evaluate({ doc, rule: rule.wordCount, label: '字数' }),
+      latestChapterTitle: await this.#evaluate({ doc, rule: rule.lastChapter, label: '最新章节' }),
       bookUrl: this.#absolute(bookUrl),
       tocUrl,
       type: 0,
@@ -242,24 +248,27 @@ export class RuleSourceRuntime {
     const doc = this.#dom(html)
     const rule = this.source.ruleToc || {}
     const nodes = queryNodes({ doc, rule: rule.chapterList })
-    return nodes
-      .map((node, index) => ({
-        name: this.#evaluate({ doc: node, rule: rule.chapterName, label: '章节名' }),
-        chapterId: this.#absolute(this.#evaluate({ doc: node, rule: rule.chapterUrl, label: '章节地址' })),
+    const chapters = []
+    for (const [index, node] of nodes.entries()) {
+      const chapter = {
+        name: await this.#evaluate({ doc: node, rule: rule.chapterName, label: '章节名' }),
+        chapterId: this.#absolute(await this.#evaluate({ doc: node, rule: rule.chapterUrl, label: '章节地址' })),
         index,
         isVip: false,
         isPay: false,
         isVolume: false,
         tag: '',
-      }))
-      .filter((chapter) => chapter.name && chapter.chapterId)
+      }
+      if (chapter.name && chapter.chapterId) chapters.push(chapter)
+    }
+    return chapters
   }
 
   async content(chapterUrl) {
     const html = await this.#fetch(this.#absolute(chapterUrl))
     const doc = this.#dom(html)
     const rule = this.source.ruleContent || {}
-    const text = this.#evaluate({ doc, rule: rule.content, label: '正文' })
+    const text = await this.#evaluate({ doc, rule: rule.content, label: '正文' })
     if (!text) throw new Error(`${this.name} 的正文规则没有取到内容`)
     return text
   }

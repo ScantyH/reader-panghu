@@ -39,13 +39,13 @@ process.on('exit', () => {
   }
 })
 
-test('规则 JS 正常执行且逃逸读不到宿主 env/文件', () => {
+test('规则 JS 正常执行且逃逸读不到宿主 env/文件', async () => {
   const dir = tempDir()
   const sentinel = join(dir, 'sentinel.txt')
   writeFileSync(sentinel, 'SENTINEL_FILE_SECRET')
   process.env.SENTINEL_SECRET = 'SENTINEL_ENV_SECRET'
   const vars = {}
-  const normal = runSourceJs("java.put('k', 'v1'); result + '|' + java.md5Encode('abc') + '|' + java.get('k')", {
+  const normal = await runSourceJs("java.put('k', 'v1'); result + '|' + java.md5Encode('abc') + '|' + java.get('k')", {
     result: 'hello',
     vars,
   })
@@ -54,7 +54,7 @@ test('规则 JS 正常执行且逃逸读不到宿主 env/文件', () => {
   const escape = `
     const proc = java.md5Encode.constructor('return process')();
     proc.env.SENTINEL_SECRET + '|' + proc.getBuiltinModule('node:fs').readFileSync(${JSON.stringify(sentinel)}, 'utf8')`
-  assert.throws(() => runSourceJs(escape, { result: '' }), /JS 规则执行失败/)
+  await assert.rejects(() => runSourceJs(escape, { result: '' }), /JS 规则执行失败/)
 })
 
 test('WebView 书源正常桥接且逃逸被隔离进程拦下', async () => {

@@ -26,6 +26,7 @@ import { resolveCoverUrl } from './cover-url.js'
 import { cleanIntro, cleanText } from './text.js'
 import { bookQuotaError, permissionsFor, sourceQuotaError } from './user-perms.js'
 import { scheduleShelfRepair, reparseBookToc } from './shelf-repair.js'
+import { currentUserId, runWithUser } from './db.js'
 import {
   AUTHOR_PARAGRAPH,
   AUTHOR_PARAGRAPH_ID,
@@ -304,7 +305,7 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
   const authorNoteDiags = []
   const logAuthorNoteDiag = (diag) => {
     const { note: _noteBody, ...safeDiag } = diag || {}
-    const entry = { at: new Date().toISOString(), event: 'author-note-extract', ...safeDiag }
+    const entry = { at: new Date().toISOString(), event: 'author-note-extract', userId: currentUserId(), ...safeDiag }
     authorNoteDiags.push(entry)
     if (authorNoteDiags.length > 20) authorNoteDiags.shift()
     const line = `[author-note] ${JSON.stringify(entry)}`
@@ -320,12 +321,14 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
   // 段评地址在服务端短期缓存（供 fetchParagraphPanel 等回退链路用）；前端拿到的
   // 是不含 key 的原始 marker 地址，带 key 的 panelUrl 只在服务端拼，不下发
   const dpMarkerCache = new Map()
-  const dpCacheKey = (bookUrl, chapterUrl, paragraph) => `${bookUrl}|${chapterUrl}|${paragraph}`
-  const cacheDpMarkers = (bookUrl, chapterUrl, markers) => {
+  // 键含 userId+origin：他人同书同章、或换源试读的 marker 不串话
+  const dpCacheKey = (bookUrl, chapterUrl, paragraph, origin = '') =>
+    `${currentUserId()}|${origin}|${bookUrl}|${chapterUrl}|${paragraph}`
+  const cacheDpMarkers = (bookUrl, chapterUrl, markers, origin = '') => {
     const now = Date.now()
     for (const marker of markers) {
       if (!marker.url) continue
-      dpMarkerCache.set(dpCacheKey(bookUrl, chapterUrl, marker.paragraph), { url: marker.url, at: now })
+      dpMarkerCache.set(dpCacheKey(bookUrl, chapterUrl, marker.paragraph, origin), { url: marker.url, at: now })
     }
     if (dpMarkerCache.size > 800) {
       for (const [key, value] of dpMarkerCache) {
@@ -345,7 +348,7 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
     }
     if (!/^https?:\/\//i.test(src)) return null
     const id = randomUUID()
-    cardImageCache.set(id, { url: src, headers: card?.headers || {}, at: Date.now() })
+    cardImageCache.set(id, { url: src, headers: card?.headers || {}, at: Date.now(), userId: currentUserId() })
     if (cardImageCache.size > 400) {
       const now = Date.now()
       for (const [key, value] of cardImageCache) {
@@ -451,6 +454,7 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
     lastChapter: String(book?.latestChapterTitle ?? ''),
     updateTime: String(book?.updateTime ?? ''),
     wordCount: String(book?.wordCount ?? ''),
+    totalChapterNum: Number(book?.totalChapterNum || 0),
   })
 
   const toBook = (book, source, existing = null) => ({
@@ -517,6 +521,12 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
     return book ? ok(book) : fail('书籍不在书架中')
   })
 
+  /** 按 bookUrl 查单本（iOS 契约）：只回这一本，不拉全量书架。 */
+  app.post('/reader3/getBookByUrl', async (req) => {
+    const book = store.getBook(String(req.body?.bookUrl ?? req.body?.url ?? ''))
+    return book ? ok(withReadTitle(book)) : fail('书籍不在书架中')
+  })
+
   /** 手动重新识别本地上传书的目录；App 确认后调用。 */
   app.post('/reader3/reparseBookToc', async (req) => {
     try {
@@ -535,45 +545,52 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
 /** 已加入书架但还没抓过目录的书：后台补目录 + 首章 + 末章 */
 const priming = new Set()
 
-async function primeBook(book) {
-  if (!book?.bookUrl || priming.has(book.bookUrl)) return
+async function primeBook(book, userId = currentUserId()) {
+  // 去重键含 userId：A 预热同书时 B 的预热不被跳过；全程显式带用户上下文
+  const primeKey = `${userId}|${book?.bookUrl || ''}`
+  if (!book?.bookUrl || priming.has(primeKey)) return
   const origin = String(book.origin || '')
   if (!origin || /^local:\/\//i.test(origin)) return
-  if ((store.getChapters(book.bookUrl, origin) || []).length) return
+  if ((store.getChapters(book.bookUrl, origin, userId) || []).length) return
 
-  priming.add(book.bookUrl)
+  priming.add(primeKey)
   try {
-    const fetched = await withRuntime(origin, (runtime) => runtime.chapter(book.tocUrl || book.bookUrl))
-    const chapters = (Array.isArray(fetched) ? fetched : []).map((chapter, index) => ({
-      title: String(chapter?.name ?? `第${index + 1}章`),
-      url: String(chapter?.chapterId ?? ''),
-      index: Number(chapter?.index ?? index),
-    }))
-    if (!chapters.length) return
+    await runWithUser(userId, async () => {
+      const fetched = await withRuntime(origin, (runtime) => runtime.chapter(book.tocUrl || book.bookUrl))
+      const chapters = (Array.isArray(fetched) ? fetched : []).map((chapter, index) => ({
+        title: String(chapter?.name ?? `第${index + 1}章`),
+        url: String(chapter?.chapterId ?? ''),
+        index: Number(chapter?.index ?? index),
+      }))
+      if (!chapters.length) return
 
-    store.saveChapters(book.bookUrl, origin, chapters)
-    store.saveBook({
-      ...book,
-      totalChapterNum: chapters.length,
-      latestChapterTitle: chapters[chapters.length - 1].title,
-    })
+      store.saveChapters(book.bookUrl, origin, chapters, userId)
+      store.saveBook(
+        {
+          ...book,
+          totalChapterNum: chapters.length,
+          latestChapterTitle: chapters[chapters.length - 1].title,
+        },
+        userId,
+      )
 
-    // 预热首章与末章正文，打开书时不用等
-    for (const index of [0, chapters.length - 1]) {
-      const chapter = chapters[index]
-      if (!chapter?.url) continue
-      try {
-        const raw = await withRuntime(origin, (runtime) => runtime.content(chapter.url))
-        const text = applyReplaceRules(cleanText(raw, { dropImages: true }), store.listReplaceRules())
-        if (text) store.saveChapterText(cacheKey(book), origin, chapter.url, text)
-      } catch {
-        /* 单章失败不影响其它 */
+      // 预热首章与末章正文，打开书时不用等
+      for (const index of [0, chapters.length - 1]) {
+        const chapter = chapters[index]
+        if (!chapter?.url) continue
+        try {
+          const raw = await withRuntime(origin, (runtime) => runtime.content(chapter.url))
+          const text = applyReplaceRules(cleanText(raw, { dropImages: true }), store.listReplaceRules())
+          if (text) store.saveChapterText(cacheKey(book), origin, chapter.url, text, userId)
+        } catch {
+          /* 单章失败不影响其它 */
+        }
       }
-    }
+    })
   } catch (error) {
     app.log.warn(`[prime] ${book.bookUrl}: ${error.message}`)
   } finally {
-    priming.delete(book.bookUrl)
+    priming.delete(primeKey)
   }
 }
 
@@ -759,7 +776,10 @@ async function primeBook(book) {
     const target = String(tocUrl || book?.tocUrl || bookUrl || '')
     const origin = String(bookSourceUrl || book?.origin || '')
     if (!target) return fail('缺少目录地址')
-    if (!refresh && book) {
+    // 请求指定了与书架不同的源（换源试读）：不读、不写原源缓存，
+    // 免得别源目录污染原源缓存且无 TTL 不自愈
+    const sameOrigin = !book || origin === String(book.origin || '')
+    if (!refresh && book && sameOrigin) {
       const cached = store.getChapters(book.bookUrl, book.origin)
       if (cached?.length) {
         const latest = cached.at(-1)?.title || ''
@@ -779,7 +799,7 @@ async function primeBook(book) {
       isVolume: Boolean(chapter?.isVolume),
       tag: String(chapter?.tag ?? ''),
     }))
-    if (book && list.length) {
+    if (book && list.length && sameOrigin) {
       store.saveChapters(book.bookUrl, book.origin, list)
       const saved = store.saveBook({ ...book, totalChapterNum: list.length, latestChapterTitle: list.at(-1)?.title || book.latestChapterTitle || '' })
       notifyBook(req, saved)
@@ -800,7 +820,7 @@ async function primeBook(book) {
       const parsed = extractDpMarkers(raw, {
         transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
       })
-      cacheDpMarkers(book.bookUrl, target, parsed)
+      cacheDpMarkers(book.bookUrl, target, parsed, origin)
       const markers = parsed.map(({ paragraph, count, url }) => ({ paragraph, count, url }))
       const cards = extractCards(raw).map(cacheCardImage).filter(Boolean)
       return ok({ markers, cards })
@@ -909,13 +929,13 @@ async function primeBook(book) {
   const fetchCommentPanel = async ({ book, origin, target, paragraph, offset, limit, tab, sort, explicitMarkerUrl = '', includeMeta = false, includeAuthorNote = false }) => {
     let markerHost = ''
     try {
-      let markerUrl = explicitMarkerUrl || dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph))?.url || ''
+      let markerUrl = explicitMarkerUrl || dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph, origin))?.url || ''
       if (!markerUrl) {
         const raw = await withRuntime(origin, (runtime) => runtime.content(target))
         const parsed = extractDpMarkers(raw, {
           transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
         })
-        cacheDpMarkers(book.bookUrl, target, parsed)
+        cacheDpMarkers(book.bookUrl, target, parsed, origin)
         markerUrl = parsed.find((item) => Number(item.paragraph) === paragraph)?.url || ''
       }
       if (!markerUrl) return { error: '这一段没有段评' }
@@ -1109,7 +1129,7 @@ async function primeBook(book) {
     const sort = req.body?.sort === 'new' ? 'new' : 'hot'
     let markerByParagraph = new Map(paragraphs.map((paragraph) => [
       paragraph,
-      dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph))?.url || '',
+      dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph, origin))?.url || '',
     ]))
     if (paragraphs.some((paragraph) => !markerByParagraph.get(paragraph))) {
       try {
@@ -1117,10 +1137,10 @@ async function primeBook(book) {
         const parsed = extractDpMarkers(raw, {
           transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
         })
-        cacheDpMarkers(book.bookUrl, target, parsed)
+        cacheDpMarkers(book.bookUrl, target, parsed, origin)
         markerByParagraph = new Map(paragraphs.map((paragraph) => [
           paragraph,
-          dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph))?.url || '',
+          dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph, origin))?.url || '',
         ]))
       } catch {
         /* 正文拉取失败：有缓存地址的段照常拉热评，其余段进 failedParagraphs */
@@ -1154,7 +1174,7 @@ async function primeBook(book) {
     const markers = extractDpMarkers(raw, {
       transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
     })
-    cacheDpMarkers(book.bookUrl, target, markers)
+    cacheDpMarkers(book.bookUrl, target, markers, origin)
     return { markers, cards: extractCards(raw) }
   }
   /** 图片卡路：alt/title 明说作者说的卡 → 作者说（图经代理）；无图不回空壳。 */
@@ -1460,7 +1480,11 @@ async function primeBook(book) {
    * 不返回正文/密钥/签名。GET/POST 均可。 */
   const selfCheckAuthorNote = async () => ok({
     ...runAuthorNoteSelfCheck(),
-    recent: [...authorNoteDiags].reverse(),
+    // 只回本人最近诊断，不串看其他用户的请求元数据
+    recent: authorNoteDiags
+      .filter((entry) => entry.userId === currentUserId())
+      .map(({ userId: _userId, ...entry }) => entry)
+      .reverse(),
   })
   app.get('/reader3/selfCheckAuthorNote', selfCheckAuthorNote)
   app.post('/reader3/selfCheckAuthorNote', selfCheckAuthorNote)
@@ -1474,11 +1498,11 @@ async function primeBook(book) {
     const rootReviewId = String(req.body?.rootReviewId || '')
     if (!target || !rootReviewId) return fail('缺少回复参数')
     try {
-      let markerUrl = dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph))?.url || ''
+      let markerUrl = dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph, origin))?.url || ''
       if (!markerUrl) {
         const raw = await withRuntime(origin, (runtime) => runtime.content(target))
         const parsed = extractDpMarkers(raw, { transform: (text) => applyReplaceRules(text, store.listReplaceRules()) })
-        cacheDpMarkers(book.bookUrl, target, parsed)
+        cacheDpMarkers(book.bookUrl, target, parsed, origin)
         markerUrl = parsed.find((item) => Number(item.paragraph) === paragraph)?.url || ''
         // 2.0.19：作者说段号 -11（paragraphId=-10）正文里没有对应 marker，
         // 任取一段 marker 只借 bookId/chapterId/origin 拼 review 地址
@@ -1587,21 +1611,24 @@ async function primeBook(book) {
       }
     }
     const origin = String(bookSourceUrl || book?.origin || '')
+    // 换源试读（origin 与书架源不同）：章节地址与正文缓存都按原源存，
+    // 不能拿来给别源用、也不能把别源正文写进原源缓存
+    const sameOrigin = !book || origin === String(book.origin || '')
     let target = String(chapterUrl || '')
-    if (!target && book) {
+    if (!target && book && sameOrigin) {
       const cached = store.getChapters(book.bookUrl, book.origin)
       const chapter = cached?.find((item) => item.index === Number(index))
       target = chapter?.url || ''
     }
     if (!target) return fail('缺少章节地址')
     // Cached text is served as-is: caching exists so a book stays readable offline.
-    if (!req.body?.refresh && book) {
+    if (!req.body?.refresh && book && sameOrigin) {
       const cached = store.getChapterText(cacheKey(book), target)
       if (cached) return ok(applyReplaceRules(cleanText(cached, { dropImages: true }), store.listReplaceRules()))
     }
     const content = await withRuntime(origin, (runtime) => runtime.content(target))
     const text = applyReplaceRules(cleanText(content, { dropImages: true }), store.listReplaceRules())
-    if (book && text) store.saveChapterText(cacheKey(book), book.origin, target, text)
+    if (book && text && sameOrigin) store.saveChapterText(cacheKey(book), book.origin, target, text)
     return ok(text)
   })
 
@@ -1768,9 +1795,13 @@ async function primeBook(book) {
       next.durChapterTitle = chapters[target]?.title || next.durChapterTitle
       next.totalChapterNum = chapters.length
       next.latestChapterTitle = chapters.at(-1)?.title || next.latestChapterTitle
+      // 只删旧源目录（且在存新目录前）：此前无差别删该书全部目录，
+      // 把刚存的新源目录一并删掉，换源后目录缓存必空
+      if (existing && existing.origin !== next.origin) {
+        store.deleteChapters(existing.bookUrl, currentUserId(), existing.origin)
+      }
       store.saveChapters(next.bookUrl, next.origin, chapters)
     }
-    store.deleteChapters(String(bookUrl ?? ''))
     return ok(store.saveBook(next))
   })
 
@@ -1810,28 +1841,32 @@ async function primeBook(book) {
     return ok({ current: line.url, name: line.name })
   })
 
-  /** 轻量书源列表：不带 html / 规则正文，手机端列表专用。 */
-  app.get('/reader3/getBookSourceList', async () =>
-    ok(
-      store.listSources().map((source) => ({
-        bookSourceUrl: String(source.bookSourceUrl || ''),
-        bookSourceName: String(source.bookSourceName || '未命名书源'),
-        bookSourceGroup: String(source.bookSourceGroup || ''),
-        bundle: String(source._bundle || ''),
-        enabled: source.enabled !== false,
-        type: source.html ? 'webview' : 'rule',
-        invalid: Boolean(source.invalid),
-        hasKey: Boolean(source._runtime?.key),
-        keyHint: String(source._runtime?.key || '').slice(-4),
-        keyCheck: source._keyCheck || null,
-        hasExplore: Boolean(source.exploreUrl || source.ruleExplore?.findUrl),
-        requiresKey: Boolean(
-          source._keyRequired ||
-          /pyqdGetKey|qdEnsureKey|source\/check|source\/hotfix/i.test(String(source.html || '')),
-        ),
-      })),
+  /** 轻量书源元数据：不带 html / 规则正文、不带密钥明文，列表与 lite 共用。 */
+  const liteSource = (source) => ({
+    bookSourceUrl: String(source.bookSourceUrl || ''),
+    bookSourceName: String(source.bookSourceName || '未命名书源'),
+    bookSourceGroup: String(source.bookSourceGroup || ''),
+    bundle: String(source._bundle || ''),
+    enabled: source.enabled !== false,
+    type: source.html ? 'webview' : 'rule',
+    invalid: Boolean(source.invalid),
+    hasKey: Boolean(source._runtime?.key),
+    keyHint: String(source._runtime?.key || '').slice(-4),
+    keyCheck: source._keyCheck || null,
+    hasExplore: Boolean(source.exploreUrl || source.ruleExplore?.findUrl),
+    requiresKey: Boolean(
+      source._keyRequired ||
+      /pyqdGetKey|qdEnsureKey|source\/check|source\/hotfix/i.test(String(source.html || '')),
     ),
-  )
+  })
+
+  app.get('/reader3/getBookSourceList', async () => ok(store.listSources().map(liteSource)))
+
+  /** 轻量书源详情（iOS 契约）：同列表元数据，不含 html；编辑仍走 getBookSource。 */
+  app.post('/reader3/getBookSourceLite', async (req) => {
+    const source = store.getSource(String(req.body?.bookSourceUrl ?? ''))
+    return source ? ok(liteSource(source)) : fail('书源不存在')
+  })
 
   app.post('/reader3/getBookSource', async (req) => {
     const source = store.getSource(String(req.body?.bookSourceUrl ?? ''))
@@ -1909,18 +1944,55 @@ async function primeBook(book) {
 
   app.get('/reader3/getSourceBundleLimit', async () => ok({ limit: SOURCE_BUNDLE_LIMIT }))
 
-  /** 每小时检测一次设置了密钥的书源是否仍然有效 */
-  app.post('/reader3/checkSourceKeys', async () => {
+  /**
+   * 密钥检测（iOS 契约）：可选 bookSourceUrls（只测交集，空数组测 0 个）、
+   * shardIndex/shardCount（按书源列表稳定顺序分片）、concurrency（默认 5、
+   * 钳制 1–10）、runId（客户端生成，轮询进度/取消用）。
+   * POST 同步跑完才返回 {runId, checked, cancelled, results}；
+   * 无 runId 的旧调用（安卓/网页）保持旧形态 {checked, results}——
+   * iOS 靠响应里有没有 runId 区分新旧后端，不能给旧调用硬加。
+   * 1 小时内测过的回缓存结果（checked 只数本轮实际重测的）。
+   */
+  const keyCheckRuns = new Map()
+  const pruneKeyCheckRuns = () => {
+    const nowMs = Date.now()
+    for (const [runId, run] of keyCheckRuns) {
+      if (run.finished && run.expiresAt < nowMs) keyCheckRuns.delete(runId)
+    }
+  }
+
+  app.post('/reader3/checkSourceKeys', async (req) => {
+    const blocked = editSourcesBlocked(req)
+    if (blocked) return fail(blocked)
+    const body = req.body || {}
+    const runId = typeof body.runId === 'string' && body.runId ? body.runId : null
+    const concurrency = Math.min(10, Math.max(1, Math.floor(Number(body.concurrency) || 5)))
+    let targets = store.listSources().filter((source) => source._runtime?.key)
+    if (Array.isArray(body.bookSourceUrls)) {
+      const wanted = new Set(body.bookSourceUrls.map((url) => String(url)))
+      targets = targets.filter((source) => wanted.has(source.bookSourceUrl))
+    }
+    const shardCount = Math.floor(Number(body.shardCount) || 0)
+    const shardIndex = Math.floor(Number(body.shardIndex) || 0)
+    if (shardCount > 1 && shardIndex >= 0 && shardIndex < shardCount) {
+      targets = targets.filter((_, index) => index % shardCount === shardIndex)
+    }
+
+    pruneKeyCheckRuns()
+    const run = runId
+      ? { userId: currentUserId(), done: 0, total: targets.length, cancelled: false, finished: false, expiresAt: 0 }
+      : null
+    if (run) keyCheckRuns.set(runId, run)
+
     const interval = 60 * 60 * 1000
-    const now = Date.now()
-    const sources = store.listSources().filter((source) => source._runtime?.key)
-    const results = []
+    const nowMs = Date.now()
+    const results = new Array(targets.length)
     let checked = 0
-    for (const source of sources) {
+    let cursor = 0
+    const checkOne = async (source) => {
       const checkedAt = Number(source._keyCheck?.checkedAt || 0)
-      if (now - checkedAt < interval) {
-        results.push({ bookSourceUrl: source.bookSourceUrl, ...source._keyCheck })
-        continue
+      if (nowMs - checkedAt < interval) {
+        return { bookSourceUrl: source.bookSourceUrl, ...source._keyCheck }
       }
       let valid = false
       let message = ''
@@ -1929,8 +2001,9 @@ async function primeBook(book) {
           withRuntime(source.bookSourceUrl, (runtime) => runtime.search('斗罗大陆', 1)),
           new Promise((_, reject) => setTimeout(() => reject(new Error('检测超时')), 12000)),
         ])
-        valid = true
-        message = `可用（${Array.isArray(books) ? books.length : 0} 个结果）`
+        const count = Array.isArray(books) ? books.length : 0
+        valid = count > 0
+        message = valid ? `可用（${count} 个结果）` : '无搜索结果，密钥可能已失效'
       } catch (error) {
         valid = false
         message = error.message || '检测失败'
@@ -1938,9 +2011,48 @@ async function primeBook(book) {
       source._keyCheck = { valid, message, checkedAt: Date.now() }
       store.saveSource(source)
       checked += 1
-      results.push({ bookSourceUrl: source.bookSourceUrl, ...source._keyCheck })
+      return { bookSourceUrl: source.bookSourceUrl, ...source._keyCheck }
     }
-    return ok({ checked, results })
+    const worker = async () => {
+      while (!run?.cancelled) {
+        const index = cursor
+        cursor += 1
+        if (index >= targets.length) return
+        results[index] = await checkOne(targets[index])
+        if (run) run.done += 1
+      }
+    }
+    try {
+      await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker))
+    } finally {
+      if (run) {
+        run.finished = true
+        run.expiresAt = Date.now() + 10 * 60 * 1000
+      }
+    }
+    const doneResults = results.filter(Boolean)
+    if (!run) return ok({ checked, results: doneResults })
+    return ok({ runId, checked, cancelled: run.cancelled, results: doneResults })
+  })
+
+  /** 密钥检测进度（iOS 契约）：未知/他人 runId 回 finished 全零，不误判。 */
+  app.get('/reader3/checkSourceKeysProgress', async (req) => {
+    const runId = String(req.query?.runId || '')
+    pruneKeyCheckRuns()
+    const run = keyCheckRuns.get(runId)
+    if (!run || run.userId !== currentUserId()) {
+      return ok({ runId, done: 0, total: 0, cancelled: false, finished: true })
+    }
+    return ok({ runId, done: run.done, total: run.total, cancelled: run.cancelled, finished: run.finished })
+  })
+
+  /** 取消密钥检测（iOS 契约）：在飞的单源不强杀（最长 12 秒），后续不再取新源。 */
+  app.post('/reader3/cancelCheckSourceKeys', async (req) => {
+    const runId = String(req.body?.runId || '')
+    const run = keyCheckRuns.get(runId)
+    if (!run || run.userId !== currentUserId()) return ok({ runId, cancelled: false })
+    run.cancelled = true
+    return ok({ runId, cancelled: true })
   })
 
   /** 导入书源：每次都必须新建一个批次，同名自动加序号，不覆盖已有批次 */
@@ -2088,6 +2200,14 @@ async function primeBook(book) {
     const saved = store.saveBook({ ...book, group: Number(groupId) || 0 })
     notifyBook(req, saved)
     return ok('保存成功')
+  })
+
+  /** 批量移组（iOS 契约）：单事务写完，返回 {moved, notFound, groupId}。 */
+  app.post('/reader3/saveBookGroupIds', async (req) => {
+    const { bookUrls, groupId } = req.body || {}
+    const result = store.saveBookGroupIds(Array.isArray(bookUrls) ? bookUrls : [], groupId)
+    for (const book of result.books) notifyBook(req, book)
+    return ok({ moved: result.moved, notFound: result.notFound, groupId: result.groupId })
   })
 
   /* ----------------------------------------------------------------- search */
@@ -2332,7 +2452,8 @@ async function primeBook(book) {
   app.get('/reader3/contentImage', async (req, reply) => {
     const id = String(req.query?.id ?? '')
     const entry = cardImageCache.get(id)
-    if (!entry) return reply.code(404).send('图片不存在或已过期')
+    // id 泄露给其他用户也不能取图：只认生成它的用户
+    if (!entry || entry.userId !== currentUserId()) return reply.code(404).send('图片不存在或已过期')
     try {
       const headers = { 'user-agent': 'reader-panghu' }
       for (const [key, value] of Object.entries(entry.headers || {})) {
@@ -2419,15 +2540,17 @@ const cacheKey = (book) => `${book.origin || ''}|${book.bookUrl}`
 /** 本地文件书的 origin 只可能是这几个；其他 local:// 是书源自己的 URL 方案。 */
   const isLocalBook = (book) => /^local:\/\/(txt|epub|docx|mobi|pdf)$/.test(String(book?.origin || ''))
 
-  /** 最近一次新章节检查的进度与结果（进程内，重启清空）。 */
-  let updateJob = {
+  /** 每用户一份新章节检查进度（进程内，重启清空）：不互相阻塞、不串看书名。 */
+  const updateJobs = new Map()
+  const emptyUpdateJob = () => ({
     running: false,
     total: 0,
     checked: 0,
     lastCheckTime: 0,
     updatedBooks: [],
     failedBooks: [],
-  }
+  })
+  const updateJobFor = (userId) => updateJobs.get(userId) || emptyUpdateJob()
 
   const toChapterList = (fetched) =>
     (Array.isArray(fetched) ? fetched : []).map((chapter, index) => ({
@@ -2437,14 +2560,14 @@ const cacheKey = (book) => `${book.origin || ''}|${book.bookUrl}`
     }))
 
   /** 检查单本书；返回新章节信息或 null。 */
-  async function checkOneBook(book) {
+  async function checkOneBook(book, userId) {
     const fetched = await withRuntime(book.origin, (runtime) => runtime.chapter(book.tocUrl || book.bookUrl))
     const chapters = toChapterList(fetched)
     if (!chapters.length) throw new Error('目录为空')
 
     const before = Number(book.totalChapterNum || 0)
     if (chapters.length > before) {
-      store.saveChapters(book.bookUrl, book.origin, chapters)
+      store.saveChapters(book.bookUrl, book.origin, chapters, userId)
       store.saveBook({
         ...book,
         totalChapterNum: chapters.length,
@@ -2452,10 +2575,10 @@ const cacheKey = (book) => `${book.origin || ''}|${book.bookUrl}`
         hasUpdate: true,
         newChapterCount: chapters.length - before,
         lastCheckTime: Date.now(),
-      })
+      }, userId)
       return { bookUrl: book.bookUrl, name: book.name, before, after: chapters.length }
     }
-    store.saveBook({ ...book, lastCheckTime: Date.now() })
+    store.saveBook({ ...book, lastCheckTime: Date.now() }, userId)
     return null
   }
 
@@ -2463,23 +2586,35 @@ const cacheKey = (book) => `${book.origin || ''}|${book.bookUrl}`
    * 后台跑完整个书架：请求立即返回，界面轮询 getChapterUpdateStatus 看进度。
    * 串行执行，避免同时打爆书源。
    */
-  async function runUpdateCheck(books) {
-    updateJob = { running: true, total: books.length, checked: 0, lastCheckTime: updateJob.lastCheckTime, updatedBooks: [], failedBooks: [] }
-    for (const book of books) {
-      try {
-        const updated = await checkOneBook(book)
-        if (updated) updateJob.updatedBooks.push(updated)
-      } catch (error) {
-        updateJob.failedBooks.push({ bookUrl: book.bookUrl, name: book.name, error: error.message })
-      }
-      updateJob.checked += 1
+  async function runUpdateCheck(books, userId) {
+    const job = {
+      running: true,
+      total: books.length,
+      checked: 0,
+      lastCheckTime: updateJobFor(userId).lastCheckTime,
+      updatedBooks: [],
+      failedBooks: [],
     }
-    updateJob.running = false
-    updateJob.lastCheckTime = Date.now()
+    updateJobs.set(userId, job)
+    // 后台任务显式带用户上下文：书源/缓存/书架都按该用户隔离
+    await runWithUser(userId, async () => {
+      for (const book of books) {
+        try {
+          const updated = await checkOneBook(book, userId)
+          if (updated) job.updatedBooks.push(updated)
+        } catch (error) {
+          job.failedBooks.push({ bookUrl: book.bookUrl, name: book.name, error: error.message })
+        }
+        job.checked += 1
+      }
+    })
+    job.running = false
+    job.lastCheckTime = Date.now()
   }
 
   app.get('/reader3/getChapterUpdateStatus', async () => {
     const localBooks = store.listBooks().filter(isLocalBook).length
+    const updateJob = updateJobFor(currentUserId())
     return ok({
       running: updateJob.running,
       total: updateJob.total,
@@ -2499,6 +2634,8 @@ const cacheKey = (book) => `${book.origin || ''}|${book.bookUrl}`
    * 只处理非本地书；单次最多 30 本。
    */
   app.post('/reader3/checkChapterUpdates', async (req) => {
+    const userId = currentUserId()
+    const updateJob = updateJobFor(userId)
     if (updateJob.running) return ok({ started: false, reason: 'already-running', total: updateJob.total })
     const limit = Math.min(Number(req.body?.limit) || 30, 30)
     const books = store
@@ -2507,7 +2644,7 @@ const cacheKey = (book) => `${book.origin || ''}|${book.bookUrl}`
       .slice(0, limit)
     if (!books.length) return ok({ started: false, reason: 'no-books', total: 0 })
 
-    void runUpdateCheck(books)
+    void runUpdateCheck(books, userId)
     return ok({ started: true, total: books.length })
   })
 
