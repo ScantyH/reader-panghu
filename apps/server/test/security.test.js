@@ -20,6 +20,7 @@ import { createRuntime } from '../../../packages/source-runtime/src/index.js'
 import { openDatabase } from '../src/db.js'
 import { hashPassword, registerAuth } from '../src/auth.js'
 import { registerReader3 } from '../src/reader3.js'
+import { registerReader3Extras } from '../src/reader3-extras.js'
 import { registerWarehouse } from '../src/warehouse.js'
 import { registerPortability } from '../src/portability.js'
 
@@ -101,6 +102,7 @@ async function makeApp({ seedAdmin = true, withReader3 = false } = {}) {
   const app = Fastify({ logger: false })
   await app.register(multipart, { limits: { fileSize: 200 * 1024 * 1024 } })
   if (withReader3) registerReader3(app, { store, dataDir: dir })
+  registerReader3Extras(app, { store, dataDir: dir })
   registerAuth(app, { store })
   registerPortability(app, { store })
   registerWarehouse(app, { store, dataDir: dir })
@@ -242,5 +244,107 @@ test('注册默认关闭、首次注册为管理员、开放注册最小权限�
     store.db.close()
   } finally {
     delete process.env.ALLOW_OPEN_REGISTRATION
+  }
+})
+
+test('安全残余：单用户远程未登录与抢管理员被拒，本机可初始化', async () => {
+  const { app, store } = await makeApp({ seedAdmin: false, withReader3: true })
+  const remote = { remoteAddress: '192.168.1.50' }
+  const anon = await app.inject({ url: '/reader3/getBookSources', ...remote })
+  assert.equal(anon.statusCode, 401)
+  const grab = json(
+    await app.inject({ method: 'POST', url: '/reader3/register', ...remote, payload: { username: 'attacker', password: 'secret123' } }),
+  )
+  assert.equal(grab.isSuccess, false)
+  const local = json(
+    await app.inject({ method: 'POST', url: '/reader3/register', payload: { username: 'owner', password: 'secret123' } }),
+  )
+  assert.equal(local.isSuccess, true)
+  await app.close()
+  store.db.close()
+})
+
+test('安全残余：段评 CSP 沙箱、封面/RSS SSRF、密钥与变量隔离', async () => {
+  let hits = 0
+  const target = createServer((req, res) => {
+    hits += 1
+    if (req.url.startsWith('/qddp/')) {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><head></head><body>DP_OK<script src="/static/app.js"></script></body></html>')
+    } else if (req.url.startsWith('/static/')) {
+      res.writeHead(200, { 'content-type': 'text/javascript' })
+      res.end('DP_STATIC_OK')
+    } else {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end('INTERNAL')
+    }
+  })
+  await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve))
+  const internal = `http://127.0.0.1:${target.address().port}`
+  process.env.SOURCE_KEY = 'GLOBAL_KEY_SENTINEL'
+  try {
+    const { app, store } = await makeApp({ withReader3: true })
+    const adminToken = await login(app, 'admin')
+    store.createUser('newbie', hashPassword('secret123'), 'user')
+    const newbie = store.findUserByName('newbie')
+    store.updateUserSettings(newbie.id, {
+      bookLimit: 200, sourceLimit: 50, allowWebdav: false,
+      allowWarehouse: false, allowEditSources: false, allowEditRss: false,
+    })
+    const newbieToken = await login(app, 'newbie')
+    store.saveSource(
+      { bookSourceUrl: internal, bookSourceName: 'known', html: '<html></html>', invalid: true, _runtime: { key: 'KEY_SENTINEL_1234' } },
+      2,
+    )
+    store.saveSource({ bookSourceUrl: 'http://nokey.example', bookSourceName: 'nokey', html: '<html></html>' }, 2)
+
+    const page = await app.inject({
+      url: `/reader3/dpPage?url=${encodeURIComponent(`${internal}/qddp/panel`)}`,
+      headers: authOf(adminToken),
+    })
+    assert.equal(page.statusCode, 200)
+    assert.match(String(page.headers['content-security-policy']), /sandbox/)
+    assert.doesNotMatch(String(page.headers['content-security-policy']), /allow-same-origin/)
+    assert.equal(page.headers['x-content-type-options'], 'nosniff')
+    const prefix = /\/reader3\/dp\/[A-Za-z0-9._-]+/.exec(page.body)?.[0]
+    assert.ok(prefix)
+    assert.equal((await app.inject({ url: `${prefix}/secret`, headers: authOf(adminToken) })).statusCode, 403)
+    assert.equal((await app.inject({ url: `${prefix}/static/app.js`, headers: authOf(adminToken) })).statusCode, 200)
+
+    hits = 0
+    const cover = await app.inject({
+      url: `/reader3/cover?path=${encodeURIComponent(`${internal}/cover.png`)}`,
+      headers: authOf(newbieToken),
+    })
+    assert.notEqual(cover.statusCode, 200)
+    assert.equal(hits, 0)
+    const rss = json(
+      await app.inject({ method: 'POST', url: '/reader3/getRssArticles', headers: authOf(newbieToken), payload: { sourceUrl: `${internal}/feed.xml` } }),
+    )
+    assert.equal(rss.isSuccess, false)
+    assert.equal(hits, 0)
+
+    const invalid = await app.inject({ method: 'POST', url: '/reader3/getInvalidBookSources', headers: authOf(adminToken), payload: {} })
+    assert.ok(!invalid.body.includes('KEY_SENTINEL'))
+    const noKey = json(
+      await app.inject({ method: 'POST', url: '/reader3/getBookSourceKey', headers: authOf(adminToken), payload: { bookSourceUrl: 'http://nokey.example' } }),
+    )
+    assert.equal(noKey.data.hasKey, false)
+    assert.ok(!JSON.stringify(noKey).includes('GLOBAL_KEY_SENTINEL'))
+
+    await app.inject({
+      method: 'POST', url: '/reader3/setSourceVariable', headers: authOf(adminToken),
+      payload: { bookSourceUrl: internal, name: 'qdKey', value: 'VAR_SENTINEL' },
+    })
+    const mine = await app.inject({ url: `/reader3/getSourceVariables?bookSourceUrl=${encodeURIComponent(internal)}`, headers: authOf(adminToken) })
+    assert.ok(!mine.body.includes('VAR_SENTINEL'))
+    const theirs = await app.inject({ url: `/reader3/getSourceVariables?bookSourceUrl=${encodeURIComponent(internal)}`, headers: authOf(newbieToken) })
+    assert.ok(!theirs.body.includes('VAR_SENTINEL') && !theirs.body.includes('qdKey'))
+
+    await app.close()
+    store.db.close()
+  } finally {
+    delete process.env.SOURCE_KEY
+    target.close()
   }
 })

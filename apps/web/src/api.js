@@ -78,7 +78,8 @@ async function request(path, { method = 'GET', body, form } = {}) {
   const token = getToken()
   const headers = { ...(init.headers || {}) }
   if (token) headers['x-auth-token'] = token
-  const response = await fetch(`${BASE}${withToken(path)}`, { ...init, headers, credentials: 'same-origin' })
+  // token 走 x-auth-token 头和 cookie，不拼进 URL，避免进服务端/代理日志
+  const response = await fetch(`${BASE}${path}`, { ...init, headers, credentials: 'same-origin' })
   const text = await response.text()
   let payload
   try {
@@ -100,7 +101,8 @@ export const api = {
   getAuthMode: () => request('/getAuthMode'),
   getUserInfo: () => request('/getUserInfo'),
   login: (username, password) => request('/login', { method: 'POST', body: { username, password } }),
-  register: (username, password) => request('/register', { method: 'POST', body: { username, password } }),
+  register: (username, password, setupToken) =>
+    request('/register', { method: 'POST', body: { username, password, ...(setupToken ? { setupToken } : {}) } }),
   logout: () => request('/logout', { method: 'POST', body: {} }),
 
   // shelf
@@ -166,7 +168,7 @@ export const api = {
   webdavList: (payload) => request('/webdavList', { method: 'POST', body: payload }),
   exportBookSources: async () => {
     const token = getToken()
-    const response = await fetch(`/reader3${withToken('/exportBookSources')}`, {
+    const response = await fetch('/reader3/exportBookSources', {
       headers: token ? { 'x-auth-token': token } : undefined,
       credentials: 'same-origin',
     })
@@ -313,7 +315,7 @@ export function shelfStream(onBook, onDelete, onOpen) {
 /** 下载网络书为 TXT / EPUB，返回 Blob 与建议文件名。 */export async function downloadBook(bookUrl, format = 'txt') {
   const query = new URLSearchParams({ bookUrl, format })
   const token = getToken()
-  const response = await fetch(`${BASE}${withToken(`/exportBook?${query}`)}`, {
+  const response = await fetch(`${BASE}/exportBook?${query}`, {
     headers: token ? { 'x-auth-token': token } : undefined,
     credentials: 'same-origin',
   })

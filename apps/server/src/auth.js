@@ -5,8 +5,12 @@
  * - 密码用 Node 内置 `scrypt`，不引依赖；
  * - 会话落在 SQLite 的 sessions 表，但带 boot_id：进程重启后旧会话全部失效，必须重新登录；cookie 与 `Authorization: Bearer`
  *   都接受，后者给 Legado 这类客户端用；
- * - **未配置任何密码用户时保持"单用户"行为**：所有请求都落到 user 1，
- *   这样既有部署和测试不受影响，打开多用户只是加账号。
+ * - **未配置任何密码用户时是"单用户"模式，但只对本机请求开放**：
+ *   回环地址请求落到 user 1 免登录；远程请求一律要求先完成初始化
+ *   （本机注册首个管理员，或用 SETUP_TOKEN 远程注册，或用
+ *   ADMIN_USERNAME/ADMIN_PASSWORD 环境变量种管理员），否则任何人
+ *   都能在设密码前读写全部 API 或抢走管理员。确需旧行为时显式设置
+ *   ALLOW_INSECURE_SINGLE_USER=1（不推荐，等于把实例对网络敞开）。
  */
 
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
@@ -22,6 +26,65 @@ const BOOT_ID = randomBytes(12).toString('hex')
 /** 会话 TTL 仍是 30 天；但实际寿命不超过本次进程运行时间。 */
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const isSessionExpired = (session, now = Date.now()) => !session || now - Number(session.createdAt) > SESSION_TTL_MS
+
+const isLoopbackAddress = (address) => {
+  const value = String(address || '').toLowerCase().replace(/^::ffff:/, '')
+  return value === '::1' || value === 'localhost' || /^127\.\d+\.\d+\.\d+$/.test(value)
+}
+
+/**
+ * 请求是否来自本机。前面挂了反向代理时 socket 地址是代理的（常为回环），
+ * 不能据此放行：带 X-Forwarded-For 且未声明 TRUST_PROXY=1 时一律按远程处理；
+ * 声明信任代理后以 XFF 首个地址为准。
+ */
+export const isLocalRequest = (req) => {
+  const forwarded = String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim()
+  if (forwarded) {
+    return process.env.TRUST_PROXY === '1' && isLoopbackAddress(forwarded)
+  }
+  return isLoopbackAddress(req.raw?.socket?.remoteAddress || req.ip)
+}
+
+const insecureSingleUser = () => process.env.ALLOW_INSECURE_SINGLE_USER === '1'
+
+/** CORS 白名单：无 Origin（同源/非浏览器）、回环、PUBLIC_BASE_URL、CORS_ORIGINS 显式列表。 */
+export const corsOriginAllowed = (origin) => {
+  if (!origin) return true
+  let url
+  try {
+    url = new URL(String(origin))
+  } catch {
+    return false
+  }
+  if (isLoopbackAddress(url.hostname)) return true
+  const allowed = new Set(
+    [process.env.PUBLIC_BASE_URL, ...(process.env.CORS_ORIGINS || '').split(',')]
+      .map((value) => {
+        try {
+          return new URL(String(value || '').trim()).origin
+        } catch {
+          return ''
+        }
+      })
+      .filter(Boolean),
+  )
+  return allowed.has(url.origin)
+}
+
+const setupTokenOk = (req) => {
+  const expected = String(process.env.SETUP_TOKEN || '')
+  if (!expected) return false
+  const given = String(req.headers?.['x-setup-token'] || req.body?.setupToken || '')
+  const a = Buffer.from(given)
+  const b = Buffer.from(expected)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+const sessionCookie = (req, token, maxAge) => {
+  const proto = String(req.headers?.['x-forwarded-proto'] || req.protocol || '').split(',')[0].trim()
+  const secure = proto === 'https' ? '; Secure' : ''
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=${maxAge}`
+}
 
 export function hashPassword(password) {
   const salt = randomBytes(16).toString('hex')
@@ -89,7 +152,8 @@ export function registerAuth(app, { store }) {
   }
 
   const resolveUserId = (req) => {
-    if (!authEnabled()) return DEFAULT_USER_ID
+    // 单用户模式只认本机请求；远程未初始化时不给默认用户身份
+    if (!authEnabled()) return isLocalRequest(req) || insecureSingleUser() ? DEFAULT_USER_ID : null
     const token = tokenOf(req)
     const session = token ? store.getSession(token) : null
     if (!session) return null
@@ -121,7 +185,7 @@ export function registerAuth(app, { store }) {
 
   app.addHook('onRequest', (req, reply, done) => {
     const userId = resolveUserId(req)
-    const required = authEnabled()
+    const required = authEnabled() || !(isLocalRequest(req) || insecureSingleUser())
     req.userId = userId
     req.authRequired = required
 
@@ -144,10 +208,19 @@ export function registerAuth(app, { store }) {
    * - 显式设置 ALLOW_OPEN_REGISTRATION=1 时开放自助注册，但新账号最小权限。
    */
   const openRegistration = () => process.env.ALLOW_OPEN_REGISTRATION === '1'
-  const registrationOpen = () => !authEnabled() || openRegistration()
+  // 首次注册（抢管理员的那一步）只允许本机或带 SETUP_TOKEN 的请求
+  const firstRegistrationAllowed = (req) =>
+    !authEnabled() && (isLocalRequest(req) || insecureSingleUser() || setupTokenOk(req))
+  const registrationOpen = (req) => firstRegistrationAllowed(req) || openRegistration()
 
-  app.get('/reader3/getAuthMode', async () =>
-    ok({ enabled: authEnabled(), userCount: userCount(), registrationOpen: registrationOpen() }),
+  app.get('/reader3/getAuthMode', async (req) =>
+    ok({
+      enabled: authEnabled(),
+      userCount: userCount(),
+      registrationOpen: registrationOpen(req),
+      setupRequired: !authEnabled() && !isLocalRequest(req) && !insecureSingleUser(),
+      setupTokenRequired: !authEnabled() && Boolean(process.env.SETUP_TOKEN) && !isLocalRequest(req),
+    }),
   )
 
   /** 诊断用：确认会话是否真的写进数据库 */
@@ -181,6 +254,9 @@ export function registerAuth(app, { store }) {
     if (!username || password.length < 6) return fail('用户名必填，密码至少 6 位')
     if (registerRateLimited(req)) return fail('注册尝试太频繁，请稍后再试')
     const firstAccount = !authEnabled()
+    if (firstAccount && !firstRegistrationAllowed(req)) {
+      return fail('首次初始化只能在本机注册，或提供 SETUP_TOKEN；也可用 ADMIN_USERNAME/ADMIN_PASSWORD 环境变量种管理员')
+    }
     if (!firstAccount && !openRegistration()) return fail('注册已关闭，请联系管理员创建账号')
     const existing = store.findUserByName(username)
     if (existing && !(firstAccount && existing.id === DEFAULT_USER_ID)) return fail('用户名已存在')
@@ -203,7 +279,7 @@ export function registerAuth(app, { store }) {
     }
     const token = randomBytes(24).toString('hex')
     store.createSession(token, { userId: user.id, username: user.username, bootId: BOOT_ID })
-    reply.header('set-cookie', `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`)
+    reply.header('set-cookie', sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000)))
     return ok({ username: user.username, token })
   })
 
@@ -215,7 +291,7 @@ export function registerAuth(app, { store }) {
     const token = randomBytes(24).toString('hex')
     store.createSession(token, { userId: user.id, username: user.username, bootId: BOOT_ID })
     app.log.info(`[auth] login pid=${process.pid} sessions=${store.countSessions()}`)
-    reply.header('set-cookie', `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`)
+    reply.header('set-cookie', sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000)))
     return ok({ username: user.username, token })
   })
 
@@ -227,6 +303,7 @@ export function registerAuth(app, { store }) {
   })
 
   app.get('/reader3/getUserInfo', async (req) => {
+    if (!authEnabled() && !req.userId) return fail('NEED_LOGIN')
     if (!authEnabled()) {
       const user = store.getUser()
       const perms = permissionOf(user, { singleUser: true })
@@ -271,7 +348,13 @@ export function registerAuth(app, { store }) {
 
   const pruned = store.deleteExpiredSessions(Date.now() - SESSION_TTL_MS)
   if (pruned > 0) app.log.info(`[auth] 清理过期会话 ${pruned} 个`)
-  app.log.info(`[auth] 多用户 ${authEnabled() ? '已启用' : '未启用（单用户模式）'}`)
+  if (authEnabled()) {
+    app.log.info('[auth] 多用户已启用')
+  } else if (insecureSingleUser()) {
+    app.log.warn('[auth] 单用户模式且 ALLOW_INSECURE_SINGLE_USER=1：未登录请求可读写全部 API，请勿暴露到不可信网络')
+  } else {
+    app.log.warn('[auth] 未初始化：单用户模式仅本机免登录，远程访问需先本机注册首个管理员、设置 SETUP_TOKEN 远程注册，或用 ADMIN_USERNAME/ADMIN_PASSWORD 种管理员')
+  }
 }
 
 export const __test__ = { hashPassword, verifyPassword, isSessionExpired }

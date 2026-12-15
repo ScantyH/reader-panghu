@@ -100,29 +100,51 @@ class CookieJar {
   }
 }
 
-/** 书源变量存储：按书源地址分文件，放在 DATA_DIR/vars 下（只在父进程读写） */
-function varsFile(scope) {
+/**
+ * 书源变量存储：按「用户 + 书源地址」分文件，放在 DATA_DIR/vars 下（只在父进程读写）。
+ * 旧版只按书源地址分文件，多用户下变量跨用户共享；历史文件只对默认用户
+ * （id=1）只读回退迁移，写入一律落带用户的新文件。与服务端 source-vars.js
+ * 的命名口径一致（sha1("userId:bookSourceUrl") 前 16 位）。
+ */
+function varsFile(userId, scope) {
   const dir = (process.env.DATA_DIR || 'data') + '/vars'
   try {
     mkdirSync(dir, { recursive: true })
   } catch {
     /* 忽略 */
   }
+  const hash = createHash('sha1')
+    .update(`${Number(userId) || 1}:${String(scope || 'default')}`)
+    .digest('hex')
+    .slice(0, 16)
+  return dir + '/' + hash + '.json'
+}
+
+function legacyVarsFile(scope) {
+  const dir = (process.env.DATA_DIR || 'data') + '/vars'
   const hash = createHash('sha1').update(String(scope || 'default')).digest('hex').slice(0, 16)
   return dir + '/' + hash + '.json'
 }
 
-function readVars(scope) {
+function readVars(userId, scope) {
   try {
-    return JSON.parse(readFileSync(varsFile(scope), 'utf8'))
+    return JSON.parse(readFileSync(varsFile(userId, scope), 'utf8'))
   } catch {
-    return {}
+    /* 落到历史文件迁移 */
   }
+  if (Number(userId) === 1) {
+    try {
+      return JSON.parse(readFileSync(legacyVarsFile(scope), 'utf8'))
+    } catch {
+      return {}
+    }
+  }
+  return {}
 }
 
-function writeVars(scope, data) {
+function writeVars(userId, scope, data) {
   try {
-    writeFileSync(varsFile(scope), JSON.stringify(data, null, 2), 'utf8')
+    writeFileSync(varsFile(userId, scope), JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 })
   } catch {
     /* 忽略 */
   }
@@ -195,6 +217,7 @@ export class WebviewSourceRuntime {
    * @param {string} [options.key]       书源密钥, seeded into the source cache
    * @param {Array<{from: string, to: string}>} [options.rewrites] plain-text rewrites applied before parsing
    * @param {Record<string, string>} [options.headers] extra headers for every bridge HTTP call
+   * @param {number} [options.userId]    owner of source variables; isolates vars per user
    */
   constructor(options) {
     if (!options?.html) throw new SourceError('html is required', { code: 'SOURCE_INVALID' })
@@ -207,6 +230,7 @@ export class WebviewSourceRuntime {
     this.key = options.key || ''
     this.rewrites = options.rewrites || []
     this.extraHeaders = options.headers || {}
+    this.userId = Number(options.userId) || 1
     this.cookies = new CookieJar()
     /** @type {Map<string, string>} */
     this.cache = new Map()
@@ -344,18 +368,18 @@ export class WebviewSourceRuntime {
   async #handleBridgeCall(name, args) {
     switch (name) {
       case 'getVariable': {
-        const vars = readVars(this.baseUrl)
+        const vars = readVars(this.userId, this.baseUrl)
         const key = String(args[0] ?? '')
         return vars[key] === undefined ? null : vars[key]
       }
       case 'setVariable': {
-        const vars = readVars(this.baseUrl)
+        const vars = readVars(this.userId, this.baseUrl)
         vars[String(args[0] ?? '')] = String(args[1] ?? '')
-        writeVars(this.baseUrl, vars)
+        writeVars(this.userId, this.baseUrl, vars)
         return String(args[1] ?? '')
       }
       case 'getLoginUser':
-        return readVars(this.baseUrl).loginUser || ''
+        return readVars(this.userId, this.baseUrl).loginUser || ''
       case 'http':
         return this.#http(args)
       case 'cookie.get':

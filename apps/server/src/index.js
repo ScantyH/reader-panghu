@@ -19,11 +19,11 @@ import { fileURLToPath } from 'node:url'
 import { generateLegadoSource } from '@reader-panghu/legado-source'
 import { SourceError, createRuntime } from '@reader-panghu/source-runtime'
 import { createRuleRuntime } from './rule-runtime.js'
-import { defaultDatabaseFile, openDatabase } from './db.js'
+import { currentUserId, defaultDatabaseFile, openDatabase } from './db.js'
 import { resolveCoverUrl } from './cover-url.js'
 import { registerReader3 } from './reader3.js'
 import { registerReader3Extras } from './reader3-extras.js'
-import { registerAuth } from './auth.js'
+import { corsOriginAllowed, registerAuth } from './auth.js'
 import { registerReadingExtras } from './reading-extras.js'
 import { registerPortability } from './portability.js'
 import { registerConvertHook, registerNotes } from './text-convert.js'
@@ -150,6 +150,7 @@ async function withRuntime(source, run) {
     timeoutMs: (source._runtime || {}).timeoutMs || SOURCE_TIMEOUT_MS,
     headers: (source._runtime || {}).headers || {},
     baseUrl: source.bookSourceUrl,
+    userId: currentUserId(),
   })
   await runtime.init()
   try {
@@ -171,9 +172,40 @@ function parseRewrites(raw) {
 
 /* --------------------------------------------------------------------- app */
 
+// 日志脱敏：会话 token 可能出现在 ?token=（SSE/图片兜底），书源密钥可能
+// 出现在段评 panelUrl 的 k= 里，完整 URL 进日志等于把凭据写进日志文件。
+const sanitizeLogUrl = (raw) => {
+  try {
+    const url = new URL(String(raw || ''), 'http://local')
+    for (const name of ['token', 'k', 'key', 'password', 'setupToken']) {
+      if (url.searchParams.has(name)) url.searchParams.set(name, '[redacted]')
+    }
+    return url.pathname + url.search
+  } catch {
+    return String(raw || '').replace(/([?&](?:token|k|key|password|setupToken)=)[^&]*/gi, '$1[redacted]')
+  }
+}
 const app = Fastify({
-  bodyLimit: 64 * 1024 * 1024, logger: { level: process.env.LOG_LEVEL || 'info' } })
-await app.register(cors, { origin: true })
+  bodyLimit: 64 * 1024 * 1024,
+  logger: {
+    level: process.env.LOG_LEVEL || 'info',
+    redact: ['req.headers.authorization', 'req.headers.cookie', 'req.headers["x-auth-token"]', 'req.headers["x-setup-token"]'],
+    serializers: {
+      req: (req) => ({
+        method: req.method,
+        url: sanitizeLogUrl(req.url),
+        hostname: req.hostname,
+        remoteAddress: req.ip,
+      }),
+    },
+  },
+})
+// CORS 不再全反射：只放行同源/回环/PUBLIC_BASE_URL/CORS_ORIGINS，
+// 否则任意网站 JS 都能跨源读写带登录态的接口。
+await app.register(cors, {
+  credentials: true,
+  origin: (origin, callback) => callback(null, corsOriginAllowed(origin)),
+})
 await app.register(multipart, { limits: { fileSize: 200 * 1024 * 1024 } })
 
 app.setErrorHandler((error, _request, reply) => {

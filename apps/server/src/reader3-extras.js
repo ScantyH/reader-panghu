@@ -15,6 +15,8 @@ import { basename, join } from 'node:path'
 import { createRuntime } from '@reader-panghu/source-runtime'
 import { createRuleRuntime } from './rule-runtime.js'
 import { makeRuntime, parseExploreKinds } from './source-tools.js'
+import { originOf, safeFetch } from './safe-fetch.js'
+import { readSourceVars, writeSourceVars } from './source-vars.js'
 import { parseDocx } from './docx.js'
 import { parseEpub } from './epub.js'
 import { parseFeed } from './rss.js'
@@ -74,6 +76,15 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
   const webdavBlocked = (req) =>
     permissionsFor(store, req).allowWebdav ? '' : '当前账号没有使用 WebDAV 的权限，请联系管理员'
   const bookQuota = (req) => bookQuotaError(store, req, 1)
+
+  /** 返回前端的书源不带密钥明文（与 reader3 sanitizeSource 同口径） */
+  const sanitizeSource = (source) => {
+    if (!source || typeof source !== 'object') return source
+    const runtime = { ...(source._runtime || {}) }
+    const key = String(runtime.key || '')
+    delete runtime.key
+    return { ...source, _runtime: runtime, hasKey: Boolean(key), keyHint: key ? key.slice(-4) : '' }
+  }
 
   const importable = (payload) => {
     const list = Array.isArray(payload) ? payload : Array.isArray(payload?.sources) ? payload.sources : [payload]
@@ -144,11 +155,22 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
   })
 
   app.post('/reader3/readRemoteSourceFile', async (req) => {
+    // 远程导入等于让服务端按任意地址出站：需编辑书源权限且只许公网地址
+    const blocked = editSourcesBlocked(req)
+    if (blocked) return fail(blocked)
     const url = String(req.body?.url ?? '')
     if (!url) return fail('缺少书源地址')
-    const response = await fetch(url, { headers: { 'user-agent': 'reader-panghu' } })
+    let response
+    try {
+      response = await safeFetch(url, {
+        headers: { 'user-agent': 'reader-panghu' },
+        maxBytes: 20 * 1024 * 1024,
+      })
+    } catch (error) {
+      return fail(`下载书源失败：${error.message}`)
+    }
     if (!response.ok) return fail(`下载书源失败：HTTP ${response.status}`)
-    const text = await response.text()
+    const text = response.buffer.toString('utf8')
     try {
       return ok(importable(JSON.parse(text)).map((entry) => JSON.stringify(entry)))
     } catch {
@@ -165,34 +187,25 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
     const name = String(req.body?.name || '').trim()
     const value = String(req.body?.value || '')
     if (!bookSourceUrl || !name) return fail('缺少书源地址或变量名')
-    const crypto = await import('node:crypto')
-    const fsMod = await import('node:fs')
-    const dir = join(dataDir, 'vars')
-    fsMod.mkdirSync(dir, { recursive: true })
-    const hash = crypto.createHash('sha1').update(bookSourceUrl).digest('hex').slice(0, 16)
-    const file = join(dir, hash + '.json')
-    let vars = {}
-    try {
-      vars = JSON.parse(fsMod.readFileSync(file, 'utf8'))
-    } catch {
-      vars = {}
-    }
+    if (!store.getSource(bookSourceUrl)) return fail('书源不存在')
+    // 变量按用户隔离存储，写自己的那份，不再跨用户共享
+    const vars = readSourceVars(currentUserId(), bookSourceUrl, dataDir)
     vars[name] = value
-    fsMod.writeFileSync(file, JSON.stringify(vars, null, 2), 'utf8')
+    writeSourceVars(currentUserId(), bookSourceUrl, vars, dataDir)
     return ok({ saved: true, name, length: value.length })
   })
 
   app.get('/reader3/getSourceVariables', async (req) => {
     const bookSourceUrl = String(req.query?.bookSourceUrl || '')
     if (!bookSourceUrl) return fail('缺少书源地址')
-    const crypto = await import('node:crypto')
-    const fsMod = await import('node:fs')
-    const hash = crypto.createHash('sha1').update(bookSourceUrl).digest('hex').slice(0, 16)
-    try {
-      return ok(JSON.parse(fsMod.readFileSync(join(dataDir, 'vars', hash + '.json'), 'utf8')))
-    } catch {
-      return ok({})
+    // 只看自己书源的变量，且只回「是否已设置+长度」，变量值常含密钥不回明文
+    if (!store.getSource(bookSourceUrl)) return ok({})
+    const vars = readSourceVars(currentUserId(), bookSourceUrl, dataDir)
+    const masked = {}
+    for (const [name, value] of Object.entries(vars)) {
+      masked[name] = { set: Boolean(value), length: String(value ?? '').length }
     }
+    return ok(masked)
   })
 
   /** 一键禁用没有搜索能力的书源（既没有 html 也没有 searchUrl） */
@@ -205,7 +218,7 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
     return ok({ total: all.length, disabled: useless.length })
   })
 
-  app.post('/reader3/getInvalidBookSources', async () => ok(store.listSources().filter((source) => source.invalid === true)))
+  app.post('/reader3/getInvalidBookSources', async () => ok(store.listSources().filter((source) => source.invalid === true).map(sanitizeSource)))
 
   app.post('/reader3/deleteInvalidBookSources', async (req) => {
     const blocked = editSourcesBlocked(req)
@@ -220,6 +233,8 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
 
   /** Real test: run the keyword search against each named source. */
   app.post('/reader3/testBookSources', async (req) => {
+    const blocked = editSourcesBlocked(req)
+    if (blocked) return fail(blocked)
     const { bookSourceUrls, keyword } = req.body || {}
     const word = String(keyword || '大奉').trim()
     const urls = Array.isArray(bookSourceUrls) && bookSourceUrls.length
@@ -239,6 +254,7 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
             rewrites: (source._runtime || {}).rewrites || [],
             timeoutMs,
             baseUrl: source.bookSourceUrl,
+            userId: currentUserId(),
           })
         : createRuleRuntime(source, { timeoutMs })
       try {
@@ -558,9 +574,15 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
   /** 拉取并解析一个订阅源，结果写入缓存。 */
   async function fetchRssArticles(sourceUrl, userId = currentUserId()) {
     const known = store.listRssSources(userId).find((item) => item.sourceUrl === sourceUrl)
-    const response = await fetch(sourceUrl, { headers: { 'user-agent': 'reader-panghu' } })
+    // 已保存的订阅源是用户显式配置，允许局域网；未保存的任意地址只许公网
+    const trustedOrigins = new Set(known ? [originOf(sourceUrl)].filter(Boolean) : [])
+    const response = await safeFetch(sourceUrl, {
+      headers: { 'user-agent': 'reader-panghu' },
+      trustedOrigins,
+      maxBytes: 10 * 1024 * 1024,
+    })
     if (!response.ok) throw new Error(`订阅源返回 HTTP ${response.status}`)
-    const feed = parseFeed(await response.text())
+    const feed = parseFeed(response.buffer.toString('utf8'))
     const articles = feed.items.map((item) => ({
       ...item,
       origin: sourceUrl,
@@ -595,6 +617,12 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
   app.post('/reader3/getRssArticles', async (req) => {
     const sourceUrl = String(req.body?.sourceUrl ?? '')
     if (!sourceUrl) return fail('缺少 sourceUrl')
+    // 任意地址拉取需编辑 RSS 权限；普通账号只能读自己已保存的订阅源
+    const known = store.listRssSources().some((item) => item.sourceUrl === sourceUrl)
+    if (!known) {
+      const blocked = editRssBlocked(req)
+      if (blocked) return fail(blocked)
+    }
     const cached = store.getCachedRss(sourceUrl)
     const fresh = cached && Date.now() - cached.fetchedAt < RSS_TTL_MS
     if (cached && fresh && !req.body?.refresh) {
@@ -610,15 +638,34 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
     }
   })
 
-  app.post('/reader3/refreshRss', async (req) => ok(await app.readerPanghuRefreshRss(req.userId ?? currentUserId())))
+  app.post('/reader3/refreshRss', async (req) => {
+    const blocked = editRssBlocked(req)
+    if (blocked) return fail(blocked)
+    return ok(await app.readerPanghuRefreshRss(req.userId ?? currentUserId()))
+  })
   /** 抓取文章正文并转成纯文本。 */
   app.post('/reader3/getRssContent', async (req) => {
     const link = String(req.body?.link || req.body?.url || '')
     if (!link) return fail('缺少文章地址')
+    // 正文地址必须来自自己订阅源的文章列表或订阅源同源；任意地址需编辑权限
+    const rssSources = store.listRssSources()
+    const knownLink = rssSources.some((source) =>
+      (store.getCachedRss(source.sourceUrl)?.articles || []).some((item) => item.link === link || item.url === link),
+    )
+    const sameOrigin = rssSources.some((source) => originOf(source.sourceUrl) && originOf(source.sourceUrl) === originOf(link))
+    if (!knownLink && !sameOrigin) {
+      const blocked = editRssBlocked(req)
+      if (blocked) return fail(blocked)
+    }
     try {
-      const response = await fetch(link, { headers: { 'user-agent': 'reader-panghu' } })
+      const trustedOrigins = new Set(rssSources.map((source) => originOf(source.sourceUrl)).filter(Boolean))
+      const response = await safeFetch(link, {
+        headers: { 'user-agent': 'reader-panghu' },
+        trustedOrigins,
+        maxBytes: 10 * 1024 * 1024,
+      })
       if (!response.ok) return fail(`文章返回 HTTP ${response.status}`)
-      const html = await response.text()
+      const html = response.buffer.toString('utf8')
       const body = html
         .replace(/<script[\s\S]*?<\/script>/gi, '')
         .replace(/<style[\s\S]*?<\/style>/gi, '')
@@ -638,12 +685,17 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
   })
 
   app.post('/reader3/readRemoteRssSourceFile', async (req) => {
+    const blocked = editRssBlocked(req)
+    if (blocked) return fail(blocked)
     const url = String(req.body?.url ?? '')
     if (!url) return fail('缺少地址')
     try {
-      const response = await fetch(url, { headers: { 'user-agent': 'reader-panghu' } })
+      const response = await safeFetch(url, {
+        headers: { 'user-agent': 'reader-panghu' },
+        maxBytes: 10 * 1024 * 1024,
+      })
       if (!response.ok) return fail(`下载失败：HTTP ${response.status}`)
-      const parsed = JSON.parse(await response.text())
+      const parsed = JSON.parse(response.buffer.toString('utf8'))
       const list = Array.isArray(parsed) ? parsed : [parsed]
       return ok(list.filter((item) => item?.sourceUrl).map((item) => JSON.stringify(item)))
     } catch (error) {
@@ -691,6 +743,8 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
 
   /** 调试：逐阶段返回请求地址、原始响应与解析结果 */
   app.post('/reader3/debugSource', async (req) => {
+    const blocked = editSourcesBlocked(req)
+    if (blocked) return fail(blocked)
     const source = store.getSource(String(req.body?.bookSourceUrl ?? ''))
     if (!source) return fail('书源不存在')
     const stage = String(req.body?.stage || 'search')

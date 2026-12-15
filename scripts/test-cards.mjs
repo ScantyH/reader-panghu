@@ -91,7 +91,7 @@ try {
   const imported = await call('/reader3/importBookSources', {
     method: 'POST',
     token,
-    body: { name: '卡片测试批次', sources: [{ bookSourceUrl: 'local://card', bookSourceName: '卡片测试源', enabled: true, html }] },
+    body: { name: '卡片测试批次', sources: [{ bookSourceUrl: base, bookSourceName: '卡片测试源', enabled: true, html }] },
   })
   check('导入卡片书源', imported.isSuccess === true, imported.errorMsg)
   const source = imported.data.bundle
@@ -113,15 +113,15 @@ try {
   const imageResponse = await fetch(`${base}${proxied}${proxied.includes('?') ? '&' : '?'}token=${token}`)
   check('代理图片可访问', imageResponse.ok && String(imageResponse.headers.get('content-type')).startsWith('image/'), `${imageResponse.status} ${imageResponse.headers.get('content-type')}`)
 
-  const set = await call('/reader3/setSourceKey', { method: 'POST', token, body: { bookSourceUrl: 'local://card', key: 'secret-key-1234' } })
+  const set = await call('/reader3/setSourceKey', { method: 'POST', token, body: { bookSourceUrl: base, key: 'secret-key-1234' } })
   check('设置书源密钥', set.isSuccess === true && set.data?.hasKey === true, JSON.stringify(set.data || set.errorMsg))
   const list = (await call('/reader3/getBookSources', { token })).data
-  const row = list.find((item) => item.bookSourceUrl === 'local://card')
+  const row = list.find((item) => item.bookSourceUrl === base)
   check('接口不回传密钥明文', row?.hasKey === true && row?.keyHint === '1234' && !JSON.stringify(row).includes('secret-key-1234'), JSON.stringify(row?._runtime))
   await call('/reader3/saveBookSource', { method: 'POST', token, body: { ...row, bookSourceName: '卡片测试源改名' } })
-  const afterSave = (await call('/reader3/getBookSources', { token })).data.find((item) => item.bookSourceUrl === 'local://card')
+  const afterSave = (await call('/reader3/getBookSources', { token })).data.find((item) => item.bookSourceUrl === base)
   check('编辑书源不会丢密钥', afterSave?.hasKey === true, JSON.stringify(afterSave?._runtime))
-  const cleared = await call('/reader3/setSourceKey', { method: 'POST', token, body: { bookSourceUrl: 'local://card', key: '' } })
+  const cleared = await call('/reader3/setSourceKey', { method: 'POST', token, body: { bookSourceUrl: base, key: '' } })
   check('可以清除密钥', cleared.data?.hasKey === false, JSON.stringify(cleared.data))
 
   await stop()

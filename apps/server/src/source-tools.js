@@ -4,6 +4,7 @@
 
 import { createRuntime } from '@reader-panghu/source-runtime'
 import { createRuleRuntime } from './rule-runtime.js'
+import { currentUserId } from './db.js'
 
 const SOURCE_TIMEOUT_MS = Number(process.env.SOURCE_TIMEOUT_MS || 30000)
 
@@ -30,6 +31,7 @@ export function makeRuntime(source) {
       timeoutMs: config.timeoutMs || SOURCE_TIMEOUT_MS,
       headers: config.headers || {},
       baseUrl: effective.bookSourceUrl,
+      userId: currentUserId(),
     })
   }
   return createRuleRuntime(effective, { timeoutMs: SOURCE_TIMEOUT_MS })

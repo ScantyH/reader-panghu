@@ -15,6 +15,7 @@
  * 非空行定位；出现在第一行正文之前的标记归到「章节名」（-1）。
  */
 
+import { safeFetch } from './safe-fetch.js'
 import { cleanText } from './text.js'
 
 const SENTINEL_RE = /\u0001DP(\d+)\u0001/g
@@ -173,16 +174,17 @@ export function stripDpMarkers(html) {
 export async function fetchComments(url, { timeoutMs = 15000 } = {}) {
   if (!url) return { ok: false, error: '没有评论地址' }
   try {
-    const response = await fetch(url, {
+    const response = await safeFetch(url, {
       headers: {
         'user-agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
         accept: 'application/json, text/plain, */*',
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
+      maxBytes: 5 * 1024 * 1024,
     })
     if (!response.ok) return { ok: false, error: `接口返回 HTTP ${response.status}` }
-    const text = await response.text()
+    const text = response.buffer.toString('utf8')
     try {
       return { ok: true, data: JSON.parse(text) }
     } catch {

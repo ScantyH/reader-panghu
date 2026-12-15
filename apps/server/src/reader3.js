@@ -11,8 +11,6 @@
  */
 
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { lookup } from 'node:dns/promises'
-import { isIP } from 'node:net'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { strToU8, zipSync } from 'fflate'
@@ -22,6 +20,7 @@ import { convertText } from './text-convert.js'
 import { extractContentImages, sourceTextToPlain } from './source-text.js'
 import { extractCards, extractDpMarkers } from './comment-markers.js'
 import { applySourceLine } from './source-tools.js'
+import { assertSafeTarget, originOf, safeFetch } from './safe-fetch.js'
 import { resolveCoverUrl } from './cover-url.js'
 import { cleanIntro, cleanText } from './text.js'
 import { bookQuotaError, permissionsFor, sourceQuotaError } from './user-perms.js'
@@ -169,15 +168,6 @@ const sourceLinesOf = (source) => {
   return lines
 }
 
-const originOf = (value) => {
-  try {
-    const url = new URL(String(value || ''))
-    return /^https?:$/.test(url.protocol) ? url.origin : ''
-  } catch {
-    return ''
-  }
-}
-
 /**
  * 段评代理可达的 origin 白名单（当前用户自己的书源，结构化精确比对）。
  * trusted = 用户显式配置的地址（bookSourceUrl / 已选线路），允许指向局域网；
@@ -205,76 +195,34 @@ const dpOriginsOf = (sources) => {
   return { known, trusted }
 }
 
-const isPrivateIp = (ip) => {
-  const value = String(ip || '').toLowerCase()
-  if (value.startsWith('::ffff:')) return isPrivateIp(value.slice(7))
-  if (value.includes(':')) {
-    return value === '::1' || value === '::' || value.startsWith('fe8') || value.startsWith('fe9') ||
-      value.startsWith('fea') || value.startsWith('feb') || value.startsWith('fc') || value.startsWith('fd')
-  }
-  const parts = value.split('.').map(Number)
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
-  const [a, b] = parts
-  return a === 0 || a === 10 || a === 127 || a >= 224 ||
-    (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19)) ||
-    (a === 100 && b >= 64 && b <= 127)
+/**
+ * 段评出站校验：origin 必须在当前用户书源白名单内，私网只放行用户显式
+ * 配置的 origin，链路本地永远拒绝（见 safe-fetch.js）。
+ */
+const assertDpTarget = (url, { known, trusted }) =>
+  assertSafeTarget(url, { knownOrigins: known, trustedOrigins: trusted })
+
+const fetchDp = (startUrl, { headers, origins, maxBytes }) =>
+  safeFetch(startUrl, { headers, knownOrigins: origins.known, trustedOrigins: origins.trusted, maxBytes })
+
+/**
+ * 段评代理响应头：上游 HTML 原样同源返回等于把书源脚本放进本站源，
+ * 必须用 CSP sandbox 把它关进不透明源（脚本可跑，但摸不到本站
+ * cookie/localStorage/接口），再加 nosniff 防内容嗅探。
+ */
+const DP_RESPONSE_HEADERS = {
+  'content-security-policy': "sandbox allow-scripts allow-forms allow-popups; frame-ancestors 'self'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'cache-control': 'private, no-store',
+}
+const applyDpHeaders = (reply) => {
+  for (const [name, value] of Object.entries(DP_RESPONSE_HEADERS)) reply.header(name, value)
+  return reply
 }
 
-const isLinkLocalIp = (ip) => {
-  const value = String(ip || '').toLowerCase().replace(/^::ffff:/, '')
-  return value.startsWith('169.254.') || value.startsWith('fe8') || value.startsWith('fe9') ||
-    value.startsWith('fea') || value.startsWith('feb')
-}
-
-/** 先校验后请求：origin 必须在白名单内，私网地址只放行用户显式配置的 origin */
-const assertDpTarget = async (url, { known, trusted }) => {
-  if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new Error('不允许的书源地址')
-  if (!known.has(url.origin)) throw new Error('不允许的书源地址')
-  const host = url.hostname.toLowerCase()
-  const addresses = isIP(host) ? [host] : (await lookup(host, { all: true })).map((entry) => entry.address)
-  if (!addresses.length) throw new Error('书源地址无法解析')
-  if (addresses.some(isLinkLocalIp)) throw new Error('不允许的书源地址')
-  if (!trusted.has(url.origin) && addresses.some(isPrivateIp)) throw new Error('不允许的书源地址')
-}
-
-/** 带校验的段评出站请求：逐跳校验重定向，限制响应大小 */
-const fetchDp = async (startUrl, { headers, origins, maxBytes }) => {
-  let url = new URL(startUrl)
-  for (let hop = 0; hop <= 5; hop += 1) {
-    await assertDpTarget(url, origins)
-    const response = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(20000) })
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = response.headers.get('location')
-      if (!location || hop === 5) throw new Error('段评页面重定向异常')
-      url = new URL(location, url)
-      continue
-    }
-    const reader = response.body?.getReader()
-    const chunks = []
-    let size = 0
-    if (reader) {
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        size += value.length
-        if (size > maxBytes) {
-          await reader.cancel().catch(() => {})
-          throw new Error('段评响应过大')
-        }
-        chunks.push(Buffer.from(value))
-      }
-    }
-    return {
-      status: response.status,
-      ok: response.ok,
-      contentType: response.headers.get('content-type') || 'application/octet-stream',
-      buffer: Buffer.concat(chunks),
-      finalUrl: url,
-    }
-  }
-  throw new Error('段评页面重定向异常')
-}
+/** dp 子资源只放行面板真正需要的路径前缀，不做任意路径 GET 代理 */
+const DP_ALLOWED_PATH = /^\/(?:qddp|book|static|img|media|api)(?:\/|$|\?)/
 
 /** 段评代理 token：HMAC 签名绑定 origin + 用户 + 过期时间，防篡改与转借 */
 const DP_TOKEN_SECRET = randomBytes(32)
@@ -425,6 +373,7 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
       timeoutMs: runtimeConfig.timeoutMs || timeoutMs,
       headers: runtimeConfig.headers || {},
       baseUrl: source.bookSourceUrl,
+      userId: currentUserId(),
     })
   }
 
@@ -954,8 +903,9 @@ async function primeBook(book, userId = currentUserId()) {
           pageUrl.protocol = line.protocol
           pageUrl.host = line.host
         }
-        const key = String(source?._runtime?.key || process.env.SOURCE_KEY || '')
-        if (key) pageUrl.searchParams.set('k', key)
+        // panelUrl 会下发前端并拼进 dpPage 地址进日志，绝不能带密钥：
+        // 删掉 marker 自带的 k，密钥由 dpPage 在服务端按书源补上。
+        pageUrl.searchParams.delete('k')
         panelUrl = pageUrl.toString()
       } catch {
         panelUrl = ''
@@ -1000,16 +950,19 @@ async function primeBook(book, userId = currentUserId()) {
       }
       if (!payload) {
         try {
-          const response = await fetch(apiUrl, {
+          const origins = dpOriginsOf(store.listSources())
+          const response = await safeFetch(apiUrl, {
             headers: {
               'user-agent':
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
               referer: `${origin}/`,
               accept: 'application/json, text/plain, */*',
             },
-            signal: AbortSignal.timeout(20000),
+            knownOrigins: origins.known,
+            trustedOrigins: origins.trusted,
+            maxBytes: 5 * 1024 * 1024,
           })
-          if (response.ok) payload = await response.json()
+          if (response.ok) payload = JSON.parse(response.buffer.toString('utf8'))
         } catch {
           /* 下面统一走 HTML 面板兜底 */
         }
@@ -1519,7 +1472,7 @@ async function primeBook(book, userId = currentUserId()) {
       url.searchParams.set('pg', String(Math.max(1, Number(req.body?.page) || 1)))
       url.searchParams.set('pz', String(Math.max(1, Math.min(20, Number(req.body?.limit) || 6))))
       const source = store.getSource(origin)
-      const key = page.searchParams.get('k') || String(source?._runtime?.key || '')
+      const key = String(source?._runtime?.key || '')
       if (key) url.searchParams.set('k', key)
       const signed = await withRuntime(origin, (runtime) => runtime.window.qget(url.toString()))
       if (signed?.statusCode >= 400) throw new Error(`HTTP ${signed.statusCode}`)
@@ -1534,8 +1487,8 @@ async function primeBook(book, userId = currentUserId()) {
     }
   })
 
-  /** 段评网页代理：把书源页面放到同源下，保留网页全部交互。
-   *  开启多用户后必须登录（auth 钩子拦截）；origin 先校验后请求。 */
+  /** 段评网页代理：上游页面经本站转发，但响应带 CSP sandbox 关进不透明源，
+   *  脚本摸不到本站登录态（见 DP_RESPONSE_HEADERS）；必须登录，origin 先校验。 */
   app.get('/reader3/dpPage', async (req, reply) => {
     const sourceUrl = String(req.query?.url || '')
     if (!/^https?:\/\//i.test(sourceUrl)) return reply.code(400).send('缺少段评页面地址')
@@ -1543,6 +1496,15 @@ async function primeBook(book, userId = currentUserId()) {
       const origins = dpOriginsOf(store.listSources())
       const target = new URL(sourceUrl)
       await assertDpTarget(target, origins)
+      // 密钥只在服务端补：前端拿到的 panelUrl 不带 k，日志里也没有
+      if (target.pathname.startsWith('/qddp') && !target.searchParams.has('k')) {
+        const owner = store.listSources().find((source) =>
+          [source.bookSourceUrl, source._line?.url, ...sourceLinesOf(source).map((line) => line.url)]
+            .some((value) => originOf(value) === target.origin),
+        )
+        const key = String(owner?._runtime?.key || '')
+        if (key) target.searchParams.set('k', key)
+      }
       const response = await fetchDp(target, {
         origins,
         maxBytes: 5 * 1024 * 1024,
@@ -1564,9 +1526,9 @@ async function primeBook(book, userId = currentUserId()) {
         html = html.split(part).join(prefix + part)
       }
       html = html.split(origin).join(prefix)
-      return reply.type('text/html; charset=utf-8').send(html)
+      return applyDpHeaders(reply).type('text/html; charset=utf-8').send(html)
     } catch (error) {
-      const status = error.message === '不允许的书源地址' ? 403 : 502
+      const status = error.message === '不允许的地址' ? 403 : 502
       return reply.code(status).send(status === 403 ? error.message : `段评页面加载失败：${error.message}`)
     }
   })
@@ -1578,6 +1540,7 @@ async function primeBook(book, userId = currentUserId()) {
     const origin = verifyDpToken(wildcard.slice(0, slash), req.userId ?? 1)
     if (!origin) return reply.code(403).send('代理地址无效或已过期，请重新打开段评')
     const rest = wildcard.slice(slash)
+    if (!DP_ALLOWED_PATH.test(rest)) return reply.code(403).send('不允许的代理路径')
     const query = String(req.raw.url || '').includes('?') ? String(req.raw.url).slice(String(req.raw.url).indexOf('?')) : ''
     try {
       const origins = dpOriginsOf(store.listSources())
@@ -1590,9 +1553,9 @@ async function primeBook(book, userId = currentUserId()) {
           accept: req.headers?.accept || '*/*',
         },
       })
-      return reply.code(response.status).type(response.contentType).send(response.buffer)
+      return applyDpHeaders(reply).code(response.status).type(response.contentType).send(response.buffer)
     } catch (error) {
-      const status = error.message === '不允许的书源地址' ? 403 : 502
+      const status = error.message === '不允许的地址' ? 403 : 502
       return reply.code(status).send(status === 403 ? error.message : `代理失败：${error.message}`)
     }
   })
@@ -1819,7 +1782,14 @@ async function primeBook(book, userId = currentUserId()) {
       lines.map(async (line) => {
         const started = Date.now()
         try {
-          const response = await fetch(`${line.url}/ping`, { signal: AbortSignal.timeout(1800) })
+          // 线路表来自书源脚本：私网线路只放行用户显式配置的 origin，防测速探活内网
+          const origins = dpOriginsOf([source])
+          const response = await safeFetch(`${line.url}/ping`, {
+            knownOrigins: new Set([...origins.known, originOf(line.url)]),
+            trustedOrigins: origins.trusted,
+            maxBytes: 64 * 1024,
+            timeoutMs: 1800,
+          })
           return { ...line, latency: response.ok ? Date.now() - started : -1, ok: response.ok }
         } catch {
           return { ...line, latency: -1, ok: false }
@@ -1831,6 +1801,9 @@ async function primeBook(book, userId = currentUserId()) {
   })
 
   app.post('/reader3/setSourceLine', async (req) => {
+    // 选线路等于把该 origin 升为 trusted（允许私网），必须有编辑书源权限
+    const blocked = editSourcesBlocked(req)
+    if (blocked) return fail(blocked)
     const source = store.getSource(String(req.body?.bookSourceUrl || ''))
     if (!source) return fail('书源不存在')
     const lines = sourceLinesOf(source)
@@ -1914,13 +1887,14 @@ async function primeBook(book, userId = currentUserId()) {
 
   /** 2.0.18：按 bookSourceUrl 取一份完整书源的密钥，下发给 App 存本地
    * （主人 12-10 拍板：后端模式从后端拉书源+密钥存 APP 本地，再按本地模式
-   * 直拉面板/热评；覆盖此前“密钥不下发”旧约束）。只回这一份书源的 key，
-   * 不含书源全文；无密钥时 hasKey=false、key=''。与 fetchParagraphPanel
-   * 拼 panelUrl 取 key 的口径一致（_runtime.key，缺省再看 SOURCE_KEY）。 */
+   * 直拉面板/热评；覆盖此前“密钥不下发”旧约束）。只回当前用户自己这份
+   * 书源的 key，不含书源全文；无密钥时 hasKey=false、key=''。
+   * 全局 SOURCE_KEY 是服务端配置，不下发给任何账号（此前回退会把全局
+   * 密钥发给每个登录用户）。 */
   app.post('/reader3/getBookSourceKey', async (req) => {
     const source = store.getSource(String(req.body?.bookSourceUrl ?? ''))
     if (!source) return fail('书源不存在')
-    const key = String(source._runtime?.key || process.env.SOURCE_KEY || '')
+    const key = String(source._runtime?.key || '')
     return ok({ bookSourceUrl: source.bookSourceUrl, hasKey: Boolean(key), key })
   })
 
@@ -2438,11 +2412,23 @@ async function primeBook(book, userId = currentUserId()) {
     try {
       const headers = { 'user-agent': 'reader-panghu' }
       if (/^https?:\/\//i.test(referer)) headers.referer = referer
-      const upstream = await fetch(target, { headers, signal: AbortSignal.timeout(20000) })
+      // 封面地址来自书源/用户输入：默认只许公网，私网只放行用户自己
+      // 书源显式配置的 origin（局域网书源的封面），防借封面代理打内网
+      const origins = dpOriginsOf(store.listSources())
+      const upstream = await safeFetch(target, {
+        headers,
+        trustedOrigins: origins.trusted,
+        maxBytes: 10 * 1024 * 1024,
+      })
       if (!upstream.ok) return reply.code(502).send('封面获取失败')
-      reply.header('cache-control', 'public, max-age=86400')
-      reply.header('content-type', upstream.headers.get('content-type') || 'image/jpeg')
-      return reply.send(Buffer.from(await upstream.arrayBuffer()))
+      const type = upstream.contentType || 'image/jpeg'
+      if (!/^image\//i.test(type)) return reply.code(502).send('返回的不是图片')
+      reply.header('cache-control', 'private, max-age=86400')
+      reply.header('content-type', type)
+      reply.header('x-content-type-options', 'nosniff')
+      // SVG 可带脚本：沙箱头让它在本站源下也跑不起来
+      reply.header('content-security-policy', "sandbox; default-src 'none'")
+      return reply.send(upstream.buffer)
     } catch (error) {
       return reply.code(502).send(`封面获取失败: ${error.message}`)
     }
@@ -2455,17 +2441,26 @@ async function primeBook(book, userId = currentUserId()) {
     // id 泄露给其他用户也不能取图：只认生成它的用户
     if (!entry || entry.userId !== currentUserId()) return reply.code(404).send('图片不存在或已过期')
     try {
+      // 只透传防盗链需要的头，书源给的任意头（Authorization 等）不代发
       const headers = { 'user-agent': 'reader-panghu' }
-      for (const [key, value] of Object.entries(entry.headers || {})) {
-        if (typeof value === 'string' || typeof value === 'number') headers[key] = String(value)
+      for (const name of ['referer', 'user-agent', 'accept', 'cookie']) {
+        const value = entry.headers?.[name] ?? entry.headers?.[name.replace(/-\w/g, (c) => c[1].toUpperCase())]
+        if (typeof value === 'string' || typeof value === 'number') headers[name] = String(value)
       }
-      const upstream = await fetch(entry.url, { headers, signal: AbortSignal.timeout(20000) })
+      const origins = dpOriginsOf(store.listSources())
+      const upstream = await safeFetch(entry.url, {
+        headers,
+        trustedOrigins: origins.trusted,
+        maxBytes: 10 * 1024 * 1024,
+      })
       if (!upstream.ok) return reply.code(502).send('图片获取失败')
-      const type = upstream.headers.get('content-type') || 'image/png'
+      const type = upstream.contentType || 'image/png'
       if (!/^image\//i.test(type)) return reply.code(502).send('返回的不是图片')
       reply.header('cache-control', 'private, max-age=3600')
       reply.header('content-type', type)
-      return reply.send(Buffer.from(await upstream.arrayBuffer()))
+      reply.header('x-content-type-options', 'nosniff')
+      reply.header('content-security-policy', "sandbox; default-src 'none'")
+      return reply.send(upstream.buffer)
     } catch (error) {
       return reply.code(502).send(`图片获取失败: ${error.message}`)
     }
@@ -2481,6 +2476,8 @@ async function primeBook(book, userId = currentUserId()) {
         if (existsSync(file)) {
           const type = ext === '.jpg' ? 'image/jpeg' : ext === '.svg' ? 'image/svg+xml' : `image/${ext.slice(1)}`
           reply.header('content-type', type)
+          reply.header('x-content-type-options', 'nosniff')
+          reply.header('content-security-policy', "sandbox; default-src 'none'")
           return reply.send(createReadStream(file))
         }
       } catch {
@@ -2497,7 +2494,8 @@ async function primeBook(book, userId = currentUserId()) {
     const part = await req.file?.()
     if (!part) return fail('缺少图片文件')
     const id = randomUUID()
-    const ext = extname(part.filename || '') || '.jpg'
+    const rawExt = extname(part.filename || '').toLowerCase()
+    const ext = ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(rawExt) ? rawExt : '.jpg'
     writeFileSync(join(coversDir, id + ext), await part.toBuffer())
     const saved = store.saveBook({ ...book, customCoverUrl: `/reader3/bookCover/${id}` })
     notifyBook(req, saved)

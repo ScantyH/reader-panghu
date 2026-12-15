@@ -1965,7 +1965,7 @@ watch(chapterTitle, () => {
           class="dp-proxy-iframe"
           :class="{ ready: dpFrameReady }"
           :src="dpPanelProxyUrl"
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+          sandbox="allow-scripts allow-forms allow-popups"
           @load="onDpFrameLoad"
           title="段评"
         />
@@ -1992,7 +1992,7 @@ watch(chapterTitle, () => {
             v-if="dpPanelHtml"
             class="dp-panel-iframe"
             :srcdoc="dpPanelHtml"
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            sandbox="allow-scripts allow-forms allow-popups"
             title="段评面板"
           />
           <template v-else>
