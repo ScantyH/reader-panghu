@@ -23,7 +23,7 @@ const SECTIONS = [
 const CHANGELOG = [
   {
     version: '2.0.21',
-    date: '未发布',
+    date: '2026-12-15',
     items: [
       '安全修复：书源 JS 改在无权限隔离子进程里运行，堵住沙箱逃逸',
       '段评代理改为必须登录并校验来源白名单，堵住未授权 SSRF',
