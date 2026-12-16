@@ -16,6 +16,7 @@
 
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
+import { remainingMs, withDeadline } from './deadline.js'
 
 export const isPrivateIp = (ip) => {
   const value = String(ip || '').toLowerCase()
@@ -68,7 +69,9 @@ export async function assertSafeTarget(url, { knownOrigins = null, trustedOrigin
   }
   if (knownOrigins && !knownOrigins.has(url.origin)) throw new Error('不允许的地址')
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  const addresses = isIP(host) ? [host] : (await lookup(host, { all: true })).map((entry) => entry.address)
+  // DNS 解析同样有界（5s），慢解析不把出站请求无限挂住。
+  const addresses = isIP(host) ? [host]
+    : (await withDeadline(lookup(host, { all: true }), 5000, '地址解析')).map((entry) => entry.address)
   if (!addresses.length) throw new Error('地址无法解析')
   if (addresses.some(isLinkLocalIp)) throw new Error('不允许的地址')
   if (!trustedOrigins.has(url.origin) && addresses.some(isPrivateIp)) throw new Error('不允许的地址')
@@ -76,10 +79,17 @@ export async function assertSafeTarget(url, { knownOrigins = null, trustedOrigin
 
 /** 带校验的出站 GET：逐跳校验重定向，限制响应大小。 */
 export async function safeFetch(startUrl, { headers = {}, knownOrigins = null, trustedOrigins = new Set(), maxBytes = 10 * 1024 * 1024, timeoutMs = 20000 } = {}) {
+  // timeoutMs 是全程总时限（含校验与全部重定向跳），不是每跳一份。
+  const deadlineAt = Date.now() + timeoutMs
   let url = new URL(String(startUrl))
   for (let hop = 0; hop <= 5; hop += 1) {
-    await assertSafeTarget(url, { knownOrigins, trustedOrigins })
-    const response = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) })
+    await withDeadline(
+      assertSafeTarget(url, { knownOrigins, trustedOrigins }),
+      remainingMs(deadlineAt), '出站校验')
+    const response = await fetch(url, {
+      headers, redirect: 'manual',
+      signal: AbortSignal.timeout(Math.max(1, remainingMs(deadlineAt))),
+    })
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get('location')
       if (!location || hop === 5) throw new Error('重定向异常')
@@ -91,7 +101,8 @@ export async function safeFetch(startUrl, { headers = {}, knownOrigins = null, t
     let size = 0
     if (reader) {
       for (;;) {
-        const { done, value } = await reader.read()
+        const { done, value } = await withDeadline(
+          reader.read(), remainingMs(deadlineAt), '响应读取')
         if (done) break
         size += value.length
         if (size > maxBytes) {
