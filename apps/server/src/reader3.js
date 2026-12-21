@@ -16,12 +16,13 @@ import { extname, join } from 'node:path'
 import { strToU8, zipSync } from 'fflate'
 import { SourceError, createRuntime } from '@reader-panghu/source-runtime'
 import { createRuleRuntime } from './rule-runtime.js'
+import { createCayRuntime } from './cay-runtime.js'
+import { isCayDocument, isCaySource, isSearchableSource, normalizeCaySource, normalizeImportedSource, sourceType } from './cay-source-format.js'
 import { convertText } from './text-convert.js'
 import { extractContentImages, sourceTextToPlain } from './source-text.js'
 import { extractCards, extractDpMarkers } from './comment-markers.js'
 import { applySourceLine } from './source-tools.js'
 import { assertSafeTarget, originOf, safeFetch } from './safe-fetch.js'
-import { COMMENT_TIMEOUTS, isDeadlineError, remainingMs, withDeadline } from './deadline.js'
 import { resolveCoverUrl } from './cover-url.js'
 import { cleanIntro, cleanText } from './text.js'
 import { bookQuotaError, permissionsFor, sourceQuotaError } from './user-perms.js'
@@ -204,10 +205,7 @@ const assertDpTarget = (url, { known, trusted }) =>
   assertSafeTarget(url, { knownOrigins: known, trustedOrigins: trusted })
 
 const fetchDp = (startUrl, { headers, origins, maxBytes }) =>
-  safeFetch(startUrl, {
-    headers, knownOrigins: origins.known, trustedOrigins: origins.trusted, maxBytes,
-    timeoutMs: COMMENT_TIMEOUTS.dpProxyMs,
-  })
+  safeFetch(startUrl, { headers, knownOrigins: origins.known, trustedOrigins: origins.trusted, maxBytes })
 
 /**
  * 段评代理响应头：上游 HTML 原样同源返回等于把书源脚本放进本站源，
@@ -354,20 +352,22 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
   }
 
   /** Build a runtime for one stored source, or throw a readable error. */
-  function runtimeFor(bookSourceUrl, timeoutCeilingMs = 0) {
+  function runtimeFor(bookSourceUrl) {
     const source = store.getSource(bookSourceUrl)
     if (!source) throw new SourceError(`书源不存在：${bookSourceUrl || '(空)'}`, { code: 'SOURCE_NOT_FOUND' })
     const runtimeConfig = source._runtime || {}
-    // 规则型书源（有 searchUrl / ruleSearch、没有 html）走规则引擎
+    // 规则型书源（有 searchUrl / ruleSearch、没有 html）走规则引擎；Cay 孤岛源走 CayRuntime
     if (!source.html) {
+      if (isCaySource(source)) {
+        return createCayRuntime(source, { timeoutMs: runtimeConfig.timeoutMs || timeoutMs })
+      }
       if (!source.searchUrl && !source.ruleSearch) {
         throw new SourceError(`书源「${source.bookSourceName || bookSourceUrl}」既没有 html 也没有搜索规则`, {
           code: 'SOURCE_INVALID',
         })
       }
       return createRuleRuntime(source, {
-        timeoutMs: Math.min(runtimeConfig.timeoutMs || timeoutMs,
-          timeoutCeilingMs > 0 ? timeoutCeilingMs : Infinity),
+        timeoutMs: runtimeConfig.timeoutMs || timeoutMs,
         userAgent: runtimeConfig.userAgent,
       })
     }
@@ -375,16 +375,15 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
       name: source.bookSourceName,
       key: runtimeConfig.key || globalKey,
       rewrites: [...globalRewrites, ...(runtimeConfig.rewrites || [])],
-      timeoutMs: Math.min(runtimeConfig.timeoutMs || timeoutMs,
-        timeoutCeilingMs > 0 ? timeoutCeilingMs : Infinity),
+      timeoutMs: runtimeConfig.timeoutMs || timeoutMs,
       headers: runtimeConfig.headers || {},
       baseUrl: source.bookSourceUrl,
       userId: currentUserId(),
     })
   }
 
-  async function withRuntime(bookSourceUrl, run, timeoutCeilingMs = 0) {
-    const runtime = runtimeFor(bookSourceUrl, timeoutCeilingMs)
+  async function withRuntime(bookSourceUrl, run) {
+    const runtime = runtimeFor(bookSourceUrl)
     await runtime.init()
     try {
       return await run(runtime)
@@ -393,16 +392,8 @@ export function registerReader3(app, { store, dataDir, options = {} }) {
     }
   }
 
-  /**
-   * 评论链专用运行时：单次调用超时压到剩余预算内，且 init+run 全程
-   * 受硬时限约束（运行时 init 自带 timeoutMs+15s，不压会挂住接口）。
-   * 到时抛 DeadlineError（code=COMMENT_TIMEOUT），调用方明确回失败。
-   */
-  const withCommentRuntime = (origin, run, budgetMs, label) =>
-    withDeadline(withRuntime(origin, run, budgetMs), budgetMs, label)
-
-  const enabledSources = () =>
-    store.listSources().filter((source) => source.enabled !== false && (source.html || source.searchUrl || source.ruleSearch))
+const enabledSources = () =>
+  store.listSources().filter((source) => source.enabled !== false && isSearchableSource(source))
 
   const toSearchBook = (book, source) => ({
     name: String(book?.name ?? ''),
@@ -779,9 +770,7 @@ async function primeBook(book, userId = currentUserId()) {
     const target = String(req.body?.chapterUrl || chapters[Number(req.body?.index) || 0]?.url || '')
     if (!target) return fail('缺少章节地址')
     try {
-      const raw = await withCommentRuntime(
-        origin, (runtime) => runtime.content(target),
-        COMMENT_TIMEOUTS.markersMs, '段评标记获取')
+      const raw = await withRuntime(origin, (runtime) => runtime.content(target))
       const parsed = extractDpMarkers(raw, {
         transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
       })
@@ -790,7 +779,7 @@ async function primeBook(book, userId = currentUserId()) {
       const cards = extractCards(raw).map(cacheCardImage).filter(Boolean)
       return ok({ markers, cards })
     } catch (error) {
-      return fail(error.message, isDeadlineError(error) ? { code: error.code } : null)
+      return fail(error.message)
     }
   })
 
@@ -890,21 +879,13 @@ async function primeBook(book, userId = currentUserId()) {
    * 2.0.19：explicitMarkerUrl 供作者说（paragraphId=-10）复用同一通道；
    * includeMeta 时多回 panelSource（api/boot/html），includeAuthorNote 时
    * 多回 authorNote（上游 payload/boot 明确字段提取，无则 null）。
-   * 两者默认关，现有面板/热评响应形状不变。
-   * 时限：全链总预算 panelMs（调用方批量接口可传更早的 deadlineAt），
-   * 每步只用剩余预算；到时返回 { error, code:'COMMENT_TIMEOUT' }，
-   * 不伪装真空。qget 至多重试一次（正文会话初始化），不无限重试。 */
-  const fetchCommentPanel = async ({ book, origin, target, paragraph, offset, limit, tab, sort, explicitMarkerUrl = '', includeMeta = false, includeAuthorNote = false, deadlineAt = 0 }) => {
+   * 两者默认关，现有面板/热评响应形状不变。 */
+  const fetchCommentPanel = async ({ book, origin, target, paragraph, offset, limit, tab, sort, explicitMarkerUrl = '', includeMeta = false, includeAuthorNote = false }) => {
     let markerHost = ''
-    const panelDeadlineAt = Math.min(
-      deadlineAt > 0 ? deadlineAt : Infinity,
-      Date.now() + COMMENT_TIMEOUTS.panelMs)
-    const budget = () => remainingMs(panelDeadlineAt)
     try {
       let markerUrl = explicitMarkerUrl || dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph, origin))?.url || ''
       if (!markerUrl) {
-        const raw = await withCommentRuntime(
-          origin, (runtime) => runtime.content(target), budget(), '段评标记获取')
+        const raw = await withRuntime(origin, (runtime) => runtime.content(target))
         const parsed = extractDpMarkers(raw, {
           transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
         })
@@ -946,9 +927,8 @@ async function primeBook(book, userId = currentUserId()) {
       // 优先调用书源自己的 qget()，由书源运行时带上密钥、设备指纹、Cookie 和签名。
       let payload = null
       let qgetError = ''
-      let directError = ''
       try {
-        const signed = await withCommentRuntime(origin, async (runtime) => {
+        const signed = await withRuntime(origin, async (runtime) => {
           if (typeof runtime.window?.qget !== 'function') return null
           const request = () => runtime.window.qget(apiUrl.toString())
           const finish = (result) => {
@@ -968,7 +948,7 @@ async function primeBook(book, userId = currentUserId()) {
             }
             return finish(await request())
           }
-        }, budget(), '段评接口请求')
+        })
         if (signed) payload = JSON.parse(String(signed))
       } catch (error) {
         qgetError = error.message
@@ -986,24 +966,20 @@ async function primeBook(book, userId = currentUserId()) {
             knownOrigins: origins.known,
             trustedOrigins: origins.trusted,
             maxBytes: 5 * 1024 * 1024,
-            timeoutMs: budget(),
           })
           if (response.ok) payload = JSON.parse(response.buffer.toString('utf8'))
-          else directError = `直连 HTTP ${response.status}`
-        } catch (error) {
-          directError = `直连失败：${error.message}`
+        } catch {
           /* 下面统一走 HTML 面板兜底 */
         }
       }
       if (!payload) {
         // 有些段落的 /qddp/api 仍会 401，但书源自己的面板 HTML 能正常出数据。
         // 用书源的 qdPanelHtml() 取整页面板，前端用 iframe 显示，保证评论可见。
-        let panelError = ''
         try {
-          const panelHtml = await withCommentRuntime(origin, async (runtime) => {
+          const panelHtml = await withRuntime(origin, async (runtime) => {
             if (typeof runtime.window?.qdPanelHtml !== 'function') return ''
             return String((await runtime.window.qdPanelHtml(markerUrl)) || '')
-          }, budget(), '段评面板获取')
+          })
           if (panelHtml && panelHtml.includes('__QD_BOOT__')) {
             try {
               const bootStart = panelHtml.indexOf('window.__QD_BOOT__=')
@@ -1036,19 +1012,11 @@ async function primeBook(book, userId = currentUserId()) {
                 : {}),
             }
           }
-        } catch (error) {
-          panelError = error.message
+        } catch {
+          /* ignore */
         }
-        // 失败语义如实报：哪一路失败写哪一路，不再一律冒充 401。
-        const reasons = [
-          qgetError ? `qget：${qgetError}` : '',
-          directError,
-          panelError ? `面板：${panelError}` : '',
-        ].filter(Boolean).join('；')
-        const timedOut = budget() <= 0
         return {
-          error: `段评接口请求失败${markerHost ? `（${markerHost}）` : ''}${reasons ? `：${reasons}` : ''}`,
-          ...(timedOut ? { code: 'COMMENT_TIMEOUT' } : {}),
+          error: `段评接口返回 401（${markerHost}）${qgetError ? `：${qgetError}` : ''}`,
           ...(includeAuthorNote
             ? { authorNoteDiag: { note: null, source: null, path: null, attempts: [{ route: 'panel-api', ok: false, reason: qgetError ? 'qget-failed' : 'api-and-boot-unavailable' }], shape: null } }
             : {}),
@@ -1073,10 +1041,7 @@ async function primeBook(book, userId = currentUserId()) {
         ...(includeAuthorNote ? { authorNote: detailed.note, authorNoteDiag: detailed } : {}),
       }
     } catch (error) {
-      return {
-        error: `段评接口请求失败：${error.message}${error.cause?.code ? `（${error.cause.code}）` : ''}${markerHost ? ` ${markerHost}` : ''}`,
-        ...(isDeadlineError(error) ? { code: error.code } : {}),
-      }
+      return { error: `段评接口请求失败：${error.message}${error.cause?.code ? `（${error.cause.code}）` : ''}${markerHost ? ` ${markerHost}` : ''}` }
     }
   }
 
@@ -1095,7 +1060,7 @@ async function primeBook(book, userId = currentUserId()) {
     const limit = Math.max(1, Math.min(20, Number(req.body?.limit) || 10))
     const tab = ['all', 'img', 'audio'].includes(String(req.body?.tab)) ? String(req.body.tab) : 'all'
     const result = await fetchParagraphPanel({ book, origin, target, paragraph, offset, limit, tab, sort: req.body?.sort })
-    if (result.error) return fail(result.error, result.code ? { code: result.code } : null)
+    if (result.error) return fail(result.error)
     return ok(result)
   })
 
@@ -1120,18 +1085,13 @@ async function primeBook(book, userId = currentUserId()) {
     if (!paragraphs.length) return fail('缺少段落列表')
     const limit = Math.max(1, Math.min(3, Number(req.body?.limit) || 1))
     const sort = req.body?.sort === 'new' ? 'new' : 'hot'
-    // 整批总时限：慢上游到时未拉到的段进 failedParagraphs 明说，
-    // 不整批挂住、不把没拉到伪装成真空（discussions 缺段+partial）。
-    const deadlineAt = Date.now() + COMMENT_TIMEOUTS.hotBatchMs
     let markerByParagraph = new Map(paragraphs.map((paragraph) => [
       paragraph,
       dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph, origin))?.url || '',
     ]))
     if (paragraphs.some((paragraph) => !markerByParagraph.get(paragraph))) {
       try {
-        const raw = await withCommentRuntime(
-          origin, (runtime) => runtime.content(target),
-          Math.min(COMMENT_TIMEOUTS.markersMs, remainingMs(deadlineAt)), '段评标记获取')
+        const raw = await withRuntime(origin, (runtime) => runtime.content(target))
         const parsed = extractDpMarkers(raw, {
           transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
         })
@@ -1151,7 +1111,7 @@ async function primeBook(book, userId = currentUserId()) {
       const batch = paragraphs.slice(start, start + CONCURRENCY)
       const results = await Promise.all(batch.map(async (paragraph) => {
         if (!markerByParagraph.get(paragraph)) return { paragraph, error: '这一段没有段评' }
-        return { paragraph, ...(await fetchParagraphPanel({ book, origin, target, paragraph, offset: 0, limit, tab: 'all', sort, deadlineAt })) }
+        return { paragraph, ...(await fetchParagraphPanel({ book, origin, target, paragraph, offset: 0, limit, tab: 'all', sort })) }
       }))
       for (const result of results) {
         if (result.error) { failedParagraphs.push(result.paragraph); continue }
@@ -1163,19 +1123,12 @@ async function primeBook(book, userId = currentUserId()) {
     }
     discussions.sort((a, b) => a.marker.paragraph - b.marker.paragraph)
     failedParagraphs.sort((a, b) => a - b)
-    return ok({
-      discussions, failedParagraphs, totalParagraphs: paragraphs.length,
-      partial: failedParagraphs.length > 0,
-    })
+    return ok({ discussions, failedParagraphs, totalParagraphs: paragraphs.length })
   })
 
   /** 2.0.19 本章说/作者说共用：拉一次正文解析全部 marker 与卡片（同 getParagraphComments 口径）。 */
-  const resolveChapterCommentBase = async ({ book, origin, target, deadlineAt = 0 }) => {
-    const raw = await withCommentRuntime(
-      origin, (runtime) => runtime.content(target),
-      Math.min(COMMENT_TIMEOUTS.markersMs,
-        deadlineAt > 0 ? remainingMs(deadlineAt) : COMMENT_TIMEOUTS.markersMs),
-      '段评标记获取')
+  const resolveChapterCommentBase = async ({ book, origin, target }) => {
+    const raw = await withRuntime(origin, (runtime) => runtime.content(target))
     const markers = extractDpMarkers(raw, {
       transform: (text) => applyReplaceRules(text, store.listReplaceRules()),
     })
@@ -1214,15 +1167,12 @@ async function primeBook(book, userId = currentUserId()) {
     const { book, origin, target, error } = commentChapterOf(req)
     if (error) return fail(error)
     const { page, pageSize, sort, tab } = parseCommentPage(req.body || {})
-    // 整页总时限：到时未拉到的段进 failedParagraphs + partial，
-    // 不整页挂住、不把失败伪装成真空（total 仍按 marker 条数）。
-    const deadlineAt = Date.now() + COMMENT_TIMEOUTS.chapterMs
     let markers
     let cards
     try {
-      ;({ markers, cards } = await resolveChapterCommentBase({ book, origin, target, deadlineAt }))
+      ;({ markers, cards } = await resolveChapterCommentBase({ book, origin, target }))
     } catch (err) {
-      return fail(err.message, isDeadlineError(err) ? { code: err.code } : null)
+      return fail(err.message)
     }
     const usable = markers.filter((marker) => marker.url)
     if (!usable.length) {
@@ -1260,7 +1210,6 @@ async function primeBook(book, userId = currentUserId()) {
             book, origin, target, paragraph, offset, limit, tab,
             sort: sort === 'default' ? undefined : sort,
             explicitMarkerUrl: marker.url, includeMeta: true, includeAuthorNote: true,
-            deadlineAt,
           })
           if (result.error || (result.html && !result.comments?.length)) { failed = true; break }
           if (!panelAuthorNote && result.authorNote) {
@@ -1319,7 +1268,6 @@ async function primeBook(book, userId = currentUserId()) {
       ...merged,
       counts: { ...counts, all: Math.max(counts.all, merged.total) },
       failedParagraphs,
-      partial: failedParagraphs.length > 0,
       totalParagraphs: usable.length,
       sort,
       tab,
@@ -1345,13 +1293,12 @@ async function primeBook(book, userId = currentUserId()) {
     const { book, origin, target, error } = commentChapterOf(req)
     if (error) return fail(error)
     const { page, pageSize, offset, sort, tab } = parseCommentPage(req.body || {})
-    const deadlineAt = Date.now() + COMMENT_TIMEOUTS.authorMs
     let markers
     let cards
     try {
-      ;({ markers, cards } = await resolveChapterCommentBase({ book, origin, target, deadlineAt }))
+      ;({ markers, cards } = await resolveChapterCommentBase({ book, origin, target }))
     } catch (err) {
-      return fail(err.message, isDeadlineError(err) ? { code: err.code } : null)
+      return fail(err.message)
     }
     let cardNoteCache
     const cardNoteOf = () => {
@@ -1390,7 +1337,7 @@ async function primeBook(book, userId = currentUserId()) {
         book, origin, target, paragraph: paragraphId - 1, offset, limit: pageSize, tab,
         sort: sort === 'default' ? undefined : sort,
         explicitMarkerUrl: withParagraphId(base.url, paragraphId),
-        includeMeta: true, includeAuthorNote: true, deadlineAt,
+        includeMeta: true, includeAuthorNote: true,
       })
       const htmlOnly = Boolean(result.html && !result.comments?.length && !result.authorNote)
       const empty = !result.error && !htmlOnly && !result.comments?.length &&
@@ -1408,7 +1355,6 @@ async function primeBook(book, userId = currentUserId()) {
         if (!firstFailure) {
           firstFailure = {
             error: result.error || '作者说评论面板只有网页，未解析出评论',
-            code: result.code || null,
             diag: result.authorNoteDiag || null,
           }
         }
@@ -1439,8 +1385,7 @@ async function primeBook(book, userId = currentUserId()) {
           paragraph: AUTHOR_PARAGRAPH, paragraphId: AUTHOR_PARAGRAPH_ID, sort, tab,
         })
       }
-      return fail(firstFailure?.error || '作者说评论加载失败',
-        firstFailure?.code ? { code: firstFailure.code } : null)
+      return fail(firstFailure?.error || '作者说评论加载失败')
     }
     const { result, paragraphId } = chosen
     const paragraph = paragraphId - 1
@@ -1510,13 +1455,10 @@ async function primeBook(book, userId = currentUserId()) {
     const paragraph = Number(req.body?.paragraph)
     const rootReviewId = String(req.body?.rootReviewId || '')
     if (!target || !rootReviewId) return fail('缺少回复参数')
-    const deadlineAt = Date.now() + COMMENT_TIMEOUTS.repliesMs
     try {
       let markerUrl = dpMarkerCache.get(dpCacheKey(book.bookUrl, target, paragraph, origin))?.url || ''
       if (!markerUrl) {
-        const raw = await withCommentRuntime(
-          origin, (runtime) => runtime.content(target),
-          Math.min(COMMENT_TIMEOUTS.markersMs, remainingMs(deadlineAt)), '段评标记获取')
+        const raw = await withRuntime(origin, (runtime) => runtime.content(target))
         const parsed = extractDpMarkers(raw, { transform: (text) => applyReplaceRules(text, store.listReplaceRules()) })
         cacheDpMarkers(book.bookUrl, target, parsed, origin)
         markerUrl = parsed.find((item) => Number(item.paragraph) === paragraph)?.url || ''
@@ -1537,12 +1479,7 @@ async function primeBook(book, userId = currentUserId()) {
       const source = store.getSource(origin)
       const key = String(source?._runtime?.key || '')
       if (key) url.searchParams.set('k', key)
-      const signed = await withCommentRuntime(origin, (runtime) => {
-        if (typeof runtime.window?.qget !== 'function') {
-          throw new Error('书源不支持段评回复（无 qget）')
-        }
-        return runtime.window.qget(url.toString())
-      }, remainingMs(deadlineAt), '回复加载')
+      const signed = await withRuntime(origin, (runtime) => runtime.window.qget(url.toString()))
       if (signed?.statusCode >= 400) throw new Error(`HTTP ${signed.statusCode}`)
       const payload = JSON.parse(String(signed?.data || '{}'))
       const data = payload?.Data || payload?.data || {}
@@ -1551,8 +1488,7 @@ async function primeBook(book, userId = currentUserId()) {
       const replies = list.map(mapReply)
       return ok({ replies, total, hasMore: Number(req.body?.page || 1) * Number(req.body?.limit || 6) < total })
     } catch (error) {
-      return fail(`回复加载失败：${error.message}`,
-        isDeadlineError(error) ? { code: error.code } : null)
+      return fail(`回复加载失败：${error.message}`)
     }
   })
 
@@ -1890,12 +1826,20 @@ async function primeBook(book, userId = currentUserId()) {
     bookSourceGroup: String(source.bookSourceGroup || ''),
     bundle: String(source._bundle || ''),
     enabled: source.enabled !== false,
-    type: source.html ? 'webview' : 'rule',
+    type: sourceType(source),
+    sourceFormat: sourceType(source),
+    cay: isCaySource(source),
+    searchable: isSearchableSource(source),
     invalid: Boolean(source.invalid),
     hasKey: Boolean(source._runtime?.key),
     keyHint: String(source._runtime?.key || '').slice(-4),
     keyCheck: source._keyCheck || null,
-    hasExplore: Boolean(source.exploreUrl || source.ruleExplore?.findUrl),
+    hasExplore: Boolean(
+      source.exploreUrl ||
+        source.ruleExplore?.findUrl ||
+        (Array.isArray(source.explore) && source.explore.length) ||
+        source.exploreItems,
+    ),
     requiresKey: Boolean(
       source._keyRequired ||
       /pyqdGetKey|qdEnsureKey|source\/check|source\/hotfix/i.test(String(source.html || '')),
@@ -1928,7 +1872,13 @@ async function primeBook(book, userId = currentUserId()) {
   app.post('/reader3/saveBookSource', async (req) => {
     const blocked = editSourcesBlocked(req)
     if (blocked) return fail(blocked)
-    const source = req.body || {}
+    let source = req.body || {}
+    // Cay 孤岛书源：原始 .cay 文档（无 bookSourceUrl）也接受，补出稳定 key 并派生列表字段
+    if (isCayDocument(source)) {
+      const normalized = normalizeCaySource(source)
+      if (!normalized) return fail('Cay 书源缺少 id / name / baseUrl')
+      source = normalized
+    }
     const url = String(source.bookSourceUrl || '')
     const existing = url ? store.getSource(url) : null
     if (url && !existing) {
@@ -1977,7 +1927,7 @@ async function primeBook(book, userId = currentUserId()) {
       row.count += 1
       if (source.enabled !== false) {
         row.enabledCount += 1
-        if (source.html || source.searchUrl) row.searchableCount += 1
+        if (isSearchableSource(source)) row.searchableCount += 1
       }
     }
     return ok(
@@ -2102,10 +2052,22 @@ async function primeBook(book, userId = currentUserId()) {
   app.post('/reader3/importBookSources', async (req) => {
     const blocked = editSourcesBlocked(req)
     if (blocked) return fail(blocked)
-    const list = Array.isArray(req.body?.sources) ? req.body.sources : []
+    const payload = req.body || {}
+    // 接受 {sources:[...]}、直接数组（可 Cay/旧两类混排）、单个 raw Cay 文档，以及 {sources: 单个 raw Cay 文档}
+    // （Web 导入单个 .cay 文件时 api.importSources(parsed, name) 发的是 {sources: cayDoc, name}）
+    const list = Array.isArray(payload)
+      ? payload
+      : Array.isArray(payload.sources)
+        ? payload.sources
+        : isCayDocument(payload)
+          ? [payload]
+          : isCayDocument(payload.sources)
+            ? [payload.sources]
+            : []
+    // 旧两类（bookSourceUrl）原样保留；Cay 文档（cay:1）归一化后带 cay:// 稳定 key 入库
     const prepared = list
-      .filter((source) => source && source.bookSourceUrl)
-      .map((source) => ({ ...source }))
+      .map((source) => normalizeImportedSource(source))
+      .filter(Boolean)
     if (!prepared.length) return fail('没有解析出书源')
     const newCount = prepared.filter((source) => !store.getSource(String(source.bookSourceUrl))).length
     if (newCount) {
@@ -2117,7 +2079,7 @@ async function primeBook(book, userId = currentUserId()) {
       return fail(`书源批次已达上限 ${SOURCE_BUNDLE_LIMIT} 个，请先汇总或删除旧批次`)
     }
     const requested =
-      String(req.body?.name || '').trim() ||
+      String((!Array.isArray(payload) && (payload.name || payload.bundle)) || '').trim() ||
       `导入 ${new Date().toLocaleString('zh-CN', { hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}`
     let bundle = requested
     for (let index = 2; names.has(bundle); index += 1) bundle = `${requested} (${index})`
@@ -2172,8 +2134,10 @@ async function primeBook(book, userId = currentUserId()) {
     const blocked = editSourcesBlocked(req)
     if (blocked) return fail(blocked)
     const body = req.body || {}
-    const list = Array.isArray(body) ? body : Array.isArray(body.sources) ? body.sources : []
-    const bundle = Array.isArray(body) ? '' : String(body.bundle || '').trim()
+    const list = (Array.isArray(body) ? body : Array.isArray(body.sources) ? body.sources : isCayDocument(body) ? [body] : isCayDocument(body.sources) ? [body.sources] : [])
+      .map((source) => normalizeImportedSource(source))
+      .filter(Boolean)
+    const bundle = Array.isArray(body) || isCayDocument(body) ? '' : String(body.bundle || '').trim()
     const withKeys = list.map((source) => preserveSourceKey(source, store.getSource(String(source?.bookSourceUrl ?? ''))))
     const prepared = bundle ? withKeys.map((source) => ({ ...source, _bundle: bundle })) : withKeys
     const newCount = prepared.filter((source) => source?.bookSourceUrl && !store.getSource(String(source.bookSourceUrl))).length
@@ -2742,5 +2706,3 @@ function parseRewrites(raw) {
     return []
   }
 }
-
-

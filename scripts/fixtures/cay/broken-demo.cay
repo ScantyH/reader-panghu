@@ -1,0 +1,15 @@
+{
+  "cay": 1,
+  "id": "cay.fixture.broken",
+  "name": "故障孤岛测试源",
+  "group": "测试",
+  "version": 1,
+  "comment": "后端测试夹具：搜索总是被源站拒绝（error 规则命中），用于验证单个 Cay 源失败不拖垮其它书源。",
+  "baseUrl": "http://cay-fixture.local",
+  "search": {
+    "request": "/api/rule/fail?q={{key}}",
+    "error": "$.error",
+    "list": "$.data.items[*]",
+    "fields": { "id": "$.bookId", "name": "$.title", "author": "$.authorName", "url": "$.bookId" }
+  }
+}

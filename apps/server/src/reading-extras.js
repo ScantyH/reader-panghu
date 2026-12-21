@@ -4,6 +4,7 @@
 
 import { evaluateRule } from './legado-rule.js'
 import { makeRuntime } from './source-tools.js'
+import { isSearchableSource } from './cay-source-format.js'
 import { permissionsFor } from './user-perms.js'
 
 const ok = (data) => ({ isSuccess: true, errorMsg: '', data })
@@ -78,7 +79,7 @@ export function registerReadingExtras(app, { store, dataDir, options = {} }) {
     let candidates = store
       .listSources()
       .filter((source) => source.enabled !== false && source.bookSourceUrl !== origin)
-      .filter((source) => source.html || source.searchUrl)
+    .filter((source) => isSearchableSource(source))
     if (bundleSet.size) candidates = candidates.filter((source) => bundleSet.has(String(source._bundle || '未归类')))
 
     const limit = Math.max(1, Math.min(30, Number(resultLimit) || 8))

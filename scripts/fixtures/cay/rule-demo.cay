@@ -1,0 +1,80 @@
+{
+  "cay": 1,
+  "id": "cay.fixture.rules",
+  "name": "规则之海测试源",
+  "group": "测试",
+  "version": 1,
+  "author": "reader-panghu tests",
+  "baseUrl": "http://cay-fixture.local",
+  "comment": "后端测试夹具：声明式规则取数（搜索 / 详情 / 分页目录 / HTML 正文 / 发现）。baseUrl 由 scripts/test-cay-source.mjs 替换为本地 mock 站点。",
+  "search": {
+    "request": "/api/rule/search?q={{key}}&page={{page}}",
+    "error": "$.error",
+    "list": "$.data.items[*]",
+    "fields": {
+      "id": "$.bookId",
+      "name": "$.title",
+      "author": "$.authorName",
+      "cover": "$.coverUrl",
+      "intro": "$.brief",
+      "kind": "$.category",
+      "status": "$.finishText",
+      "wordCount": "$.words",
+      "lastChapter": { "rule": "$.lastChapterName", "suffix": "（最新）" },
+      "url": "$.bookId"
+    }
+  },
+  "detail": {
+    "request": "/api/rule/book/{{book.id}}",
+    "fields": {
+      "author": "$.data.author",
+      "intro": "$.data.desc",
+      "cover": "$.data.cover",
+      "lastChapter": "$.data.lastChapter",
+      "status": "$.data.status",
+      "kind": "$.data.kind",
+      "wordCount": "$.data.words",
+      "tags": { "rule": "$.data.tags[*]", "join": "/", "prefix": "标签：" }
+    }
+  },
+  "toc": {
+    "request": "/api/rule/toc/{{book.id}}?page={{page}}",
+    "paginated": true,
+    "list": "$.data.chapters[*]",
+    "fields": {
+      "id": "$.chapterId",
+      "title": "$.name",
+      "isVolume": "$.isVolume"
+    },
+    "meta": { "total": "$.data.total", "hasMore": "$.data.hasMore" }
+  },
+  "content": {
+    "request": "/api/rule/chapter/{{chapter.id}}?book={{book.id}}",
+    "error": "$.data.error",
+    "format": "html",
+    "title": "$.data.title",
+    "text": "$.data.html",
+    "authorNote": "$.data.authorSay",
+    "skipEmpty": true,
+    "replace": [
+      ["<p>广告：[\\s\\S]*?</p>", ""]
+    ]
+  },
+  "explore": [
+    {
+      "title": "奇幻",
+      "request": "/api/rule/explore?cat=fantasy&page={{page}}",
+      "list": "$.data.items[*]",
+      "fields": {
+        "id": "$.bookId",
+        "name": "$.title",
+        "author": "$.authorName",
+        "cover": "$.coverUrl",
+        "intro": "$.brief",
+        "kind": "$.category",
+        "lastChapter": "$.lastChapterName",
+        "url": "$.bookId"
+      }
+    }
+  ]
+}

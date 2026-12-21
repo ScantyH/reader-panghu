@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url'
 import { generateLegadoSource } from '@reader-panghu/legado-source'
 import { SourceError, createRuntime } from '@reader-panghu/source-runtime'
 import { createRuleRuntime } from './rule-runtime.js'
+import { createCayRuntime } from './cay-runtime.js'
+import { isCaySource, isSearchableSource, sourceType } from './cay-source-format.js'
 import { currentUserId, defaultDatabaseFile, openDatabase } from './db.js'
 import { resolveCoverUrl } from './cover-url.js'
 import { registerReader3 } from './reader3.js'
@@ -79,9 +81,9 @@ const slug = (input) =>
 
 const sourceId = (source) => slug(source.id || source.bookSourceName || source.bookSourceUrl)
 
-/** 可执行的书源：WebView（html）或规则型（searchUrl / ruleSearch）。 */
+/** 可执行的书源：WebView（html）、规则型（searchUrl / ruleSearch）或 Cay 孤岛源。 */
 const executableSources = () =>
-  store.listSources().filter((source) => source.enabled !== false && (source.html || source.searchUrl || source.ruleSearch))
+  store.listSources().filter((source) => source.enabled !== false && isSearchableSource(source))
 
 function pickSource(id) {
   const all = executableSources()
@@ -135,7 +137,9 @@ function normalizeChapter(chapter, req, source, index) {
 async function withRuntime(source, run) {
   const runtimeConfig = source._runtime || {}
   if (!source.html) {
-    const runtime = createRuleRuntime(source, { timeoutMs: SOURCE_TIMEOUT_MS })
+    const runtime = isCaySource(source)
+      ? createCayRuntime(source, { timeoutMs: runtimeConfig.timeoutMs || SOURCE_TIMEOUT_MS })
+      : createRuleRuntime(source, { timeoutMs: SOURCE_TIMEOUT_MS })
     await runtime.init()
     try {
       return await run(runtime)
@@ -245,7 +249,7 @@ app.get('/api/sources', async (req) => {
     id: sourceId(source),
     name: source.bookSourceName,
     group: source.bookSourceGroup || '',
-    type: source.html ? 'webview' : 'rule',
+    type: sourceType(source),
     legadoSource: `${base}/api/legado-source/${encodeURIComponent(sourceId(source))}`,
   }))
 })

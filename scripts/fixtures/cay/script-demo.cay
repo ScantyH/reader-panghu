@@ -1,0 +1,16 @@
+{
+  "cay": 1,
+  "id": "cay.fixture.script",
+  "name": "脚本孤岛测试源",
+  "group": "测试",
+  "version": 1,
+  "author": "reader-panghu tests",
+  "baseUrl": "http://cay-fixture.local",
+  "comment": "后端测试夹具：脚本取数路径（async searchBooks/loadDetail/loadToc/loadContent，用 cay.http / cay.html / cay.crypto）。baseUrl 由 scripts/test-cay-source.mjs 替换为本地 mock 站点。",
+  "script": "async function searchBooks(ctx) {\n  var res = await cay.http.post('/api/script/search', { q: ctx.key, page: ctx.page || 1 }, { headers: { 'content-type': 'application/json' } });\n  if (res.status !== 200) throw new Error('搜索接口 HTTP ' + res.status);\n  var data = JSON.parse(res.body).data || {};\n  return (data.items || []).map(function (it) {\n    return { id: it.noteId, name: it.name, author: it.writer, cover: it.cover, intro: it.summary, kind: it.genre, wordCount: it.size, lastChapter: it.latest, url: it.noteId, vars: { token: data.sign || '' } };\n  });\n}\nasync function loadDetail(ctx) {\n  var json = await cay.http.json('/api/script/book/' + encodeURIComponent(ctx.book.id));\n  var d = json.data || {};\n  return { name: d.name, author: d.writer, intro: d.summary, cover: d.cover, kind: d.genre, wordCount: d.size, lastChapter: d.latest, url: d.id, vars: { detailLoaded: true, tags: (d.tags || []).join('/') } };\n}\nasync function loadToc(ctx) {\n  var res = await cay.http.get('/api/script/book/' + encodeURIComponent(ctx.book.id) + '/toc');\n  if (res.status !== 200) throw new Error('目录接口 HTTP ' + res.status);\n  var data = JSON.parse(res.body).data || {};\n  return (data.chapters || []).map(function (c, i) {\n    return { id: c.cid, title: c.title, url: c.href, isVolume: !!c.volume, tag: c.note || '', order: i };\n  });\n}\nasync function loadContent(ctx) {\n  var res = await cay.http.get('/api/script/chapter/' + encodeURIComponent(ctx.chapter.id) + '?book=' + encodeURIComponent(ctx.book.id));\n  if (res.status !== 200) throw new Error('正文接口 HTTP ' + res.status);\n  var data = JSON.parse(res.body).data || {};\n  var found = cay.html.select(data.content || '', 'p');\n  var paras = Array.isArray(found) ? found : (found ? [found] : []);\n  var paragraphs = paras.filter(function (s) { return typeof s === 'string' && s.trim().length > 0 && s.indexOf('广告') !== 0; });\n  var sign = cay.crypto.md5(ctx.book.id + ':' + ctx.chapter.id).slice(0, 8);\n  paragraphs.push('校验码 ' + sign);\n  return { title: data.title || ctx.chapter.title, paragraphs: paragraphs };\n}"
+  ,
+  "search": { "call": "searchBooks" },
+  "detail": { "call": "loadDetail" },
+  "toc": { "call": "loadToc" },
+  "content": { "call": "loadContent" }
+}

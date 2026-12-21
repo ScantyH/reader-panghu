@@ -14,6 +14,8 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { createRuntime } from '@reader-panghu/source-runtime'
 import { createRuleRuntime } from './rule-runtime.js'
+import { createCayRuntime } from './cay-runtime.js'
+import { isCaySource, isSearchableSource, normalizeImportedSource } from './cay-source-format.js'
 import { makeRuntime, parseExploreKinds } from './source-tools.js'
 import { originOf, safeFetch } from './safe-fetch.js'
 import { readSourceVars, writeSourceVars } from './source-vars.js'
@@ -88,7 +90,8 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
 
   const importable = (payload) => {
     const list = Array.isArray(payload) ? payload : Array.isArray(payload?.sources) ? payload.sources : [payload]
-    return list.filter((entry) => entry && entry.bookSourceUrl)
+    // 旧两类按 bookSourceUrl 过滤；Cay 文档（cay:1）归一化后补出 cay:// 稳定 key
+    return list.map((entry) => normalizeImportedSource(entry)).filter(Boolean)
   }
 
   /* --------------------------------------------------------------- bookmarks */
@@ -213,7 +216,7 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
     const blocked = editSourcesBlocked(req)
     if (blocked) return fail(blocked)
     const all = store.listSources()
-    const useless = all.filter((source) => !source.html && !String(source.searchUrl || '').trim())
+  const useless = all.filter((source) => !isSearchableSource(source))
     for (const source of useless) store.saveSource({ ...source, enabled: false })
     return ok({ total: all.length, disabled: useless.length })
   })
@@ -239,7 +242,7 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
     const word = String(keyword || '大奉').trim()
     const urls = Array.isArray(bookSourceUrls) && bookSourceUrls.length
       ? bookSourceUrls.map(String)
-      : store.listSources().filter((source) => source.html || source.searchUrl || source.ruleSearch).map((source) => source.bookSourceUrl)
+    : store.listSources().filter((source) => isSearchableSource(source)).map((source) => source.bookSourceUrl)
     const results = []
     for (const url of urls) {
       const source = store.getSource(url)
@@ -247,8 +250,10 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
         results.push({ bookSourceName: url, bookSourceUrl: url, valid: false, searchOk: false, exploreOk: false, keyword: word, searchError: '书源不存在', markedInvalid: false })
         continue
       }
-      const runtime = source.html
-        ? createRuntime(source, {
+    const runtime = isCaySource(source)
+      ? createCayRuntime(source, { timeoutMs })
+      : source.html
+      ? createRuntime(source, {
             name: source.bookSourceName,
             key: (source._runtime || {}).key || process.env.SOURCE_KEY || '',
             rewrites: (source._runtime || {}).rewrites || [],
@@ -719,6 +724,12 @@ export function registerReader3Extras(app, { store, dataDir, options = {} }) {
     const source = store.getSource(String(req.body?.bookSourceUrl ?? ''))
     if (!source) return fail('书源不存在')
     const kinds = parseExploreKinds(source.exploreUrl || source.ruleExplore?.findUrl || '')
+    if (isCaySource(source)) {
+      const entries = (Array.isArray(source.explore) ? source.explore : [])
+        .filter((entry) => entry && typeof entry.title === 'string' && entry.title)
+        .map((entry) => ({ title: entry.title, url: entry.title, group: String(entry.group || ''), style: String(entry.style || '') }))
+      return ok(entries)
+    }
     return ok(kinds)
   })
 

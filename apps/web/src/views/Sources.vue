@@ -223,6 +223,7 @@ function showMoreSources() {
 const exploreable = computed(() => sources.value.filter((item) => item.hasExplore))
 const invalidCount = computed(() => sources.value.filter((item) => item.invalid === true).length)
 const webviewCount = computed(() => sources.value.filter((item) => item.type === 'webview').length)
+const cayCount = computed(() => sources.value.filter((item) => item.type === 'cay').length)
 
 async function load() {
   loading.value = true
@@ -282,7 +283,7 @@ async function importFile(event) {
   try {
     const parsed = await api.importSourceFile(file)
     if (!parsed.length) throw new Error('文件里没有解析出书源')
-    const result = await api.importSources(parsed, file.name.replace(/\.json$/i, ''))
+    const result = await api.importSources(parsed, file.name.replace(/\.(json|cay)$/i, ''))
     window.__toast?.(`已导入 ${parsed.length} 个书源，新批次「${result.bundle}」`)
     await load()
   } catch (error) {
@@ -585,7 +586,7 @@ onMounted(load)
   <div>
     <div class="page-head">
       <h1>书源</h1>
-      <span class="badge">{{ sources.length }} 个 · WebView {{ webviewCount }} · 失效 {{ invalidCount }}</span>
+      <span class="badge">{{ sources.length }} 个 · WebView {{ webviewCount }} · Cay 孤岛 {{ cayCount }} · 失效 {{ invalidCount }}</span>
       <div class="spacer" />
       <button class="ghost" :disabled="loading" @click="exportSources">导出 JSON</button>
       <button class="ghost" :disabled="loading" @click="load">刷新</button>
@@ -661,7 +662,7 @@ onMounted(load)
             <div style="flex: 1; min-width: 0">
               <div class="row" style="gap: 6px; flex-wrap: wrap">
                 <strong>{{ source.bookSourceName }}</strong>
-                <span class="badge" :class="{ accent: source.type === 'webview' }">{{ source.type === 'webview' ? 'WebView' : '规则' }}</span>
+                <span class="badge" :class="{ accent: source.type === 'webview' || source.type === 'cay' }">{{ source.type === 'cay' ? 'Cay 孤岛' : source.type === 'webview' ? 'WebView' : '规则' }}</span>
                 <span v-if="source.bookSourceGroup" class="badge">{{ source.bookSourceGroup }}</span>
                 <span
                   v-if="source.type === 'webview'"
@@ -696,7 +697,7 @@ onMounted(load)
       </template>
 
       <div class="row" style="margin: 16px 0 12px; flex-wrap: wrap">
-        <input ref="fileInput" type="file" accept=".json" hidden @change="importFile" />
+        <input ref="fileInput" type="file" accept=".json,.cay" hidden @change="importFile" />
         <button class="primary" @click="fileInput.click()">导入文件</button>
         <button @click="exportSources">导出</button>
         <input v-model="remoteUrl" placeholder="远程书源地址（订阅链接）" style="flex: 1; min-width: 200px" @keyup.enter="importRemote" />

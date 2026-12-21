@@ -26,6 +26,7 @@ const SUITES = [
   'test-rss',
   'test-webdav',
   'test-rule-source',
+  'test-cay-source',
   'test-source-tools',
   'test-bundles',
   'test-cards',

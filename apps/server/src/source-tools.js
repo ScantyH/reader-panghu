@@ -4,6 +4,8 @@
 
 import { createRuntime } from '@reader-panghu/source-runtime'
 import { createRuleRuntime } from './rule-runtime.js'
+import { createCayRuntime } from './cay-runtime.js'
+import { isCaySource } from './cay-source-format.js'
 import { currentUserId } from './db.js'
 
 const SOURCE_TIMEOUT_MS = Number(process.env.SOURCE_TIMEOUT_MS || 30000)
@@ -22,6 +24,7 @@ export function applySourceLine(source) {
 /** 统一构造运行时：有 html 走 WebView 运行时，否则走规则引擎 */
 export function makeRuntime(source) {
   const effective = applySourceLine(source)
+  if (isCaySource(effective)) return createCayRuntime(effective, { timeoutMs: SOURCE_TIMEOUT_MS })
   if (effective.html) {
     const config = effective._runtime || {}
     return createRuntime(effective, {
