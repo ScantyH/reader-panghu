@@ -56,7 +56,7 @@ PORT=18080 DATA_DIR=./data node apps/server/src/index.js
 |---|---|---|
 | `PORT` | 监听端口 | `18080` |
 | `DATA_DIR` | 数据目录（SQLite、书仓） | `./data` |
-| `LIBRARY_DIR` | 书仓根目录 | `$DATA_DIR/library` |
+| `LIBRARY_DIR` | 本地书仓根目录（后端所在主机的本地磁盘目录，不依赖云盘） | `$DATA_DIR/library` |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 启动时创建/提权管理员 | 无 |
 | `ALLOW_OPEN_REGISTRATION` | `1` 时开放自助注册（新账号最小权限）；默认关闭，仅首次注册的账号可自助创建并成为管理员 | 无 |
 | `SOURCE_TIMEOUT_MS` | 书源请求超时 | `30000` |

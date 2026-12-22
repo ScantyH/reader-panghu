@@ -14,13 +14,20 @@ const SECTIONS = [
   { id: 'account', label: '账号管理', icon: '👤', desc: '账号信息、密码与用户' },
   { id: 'layout', label: '布局设定', icon: '🎨', desc: '选择桌面导航与显示布局' },
   { id: 'shelf', label: '书架设置', icon: '🗂️', desc: '批量管理与分组' },
-  { id: 'books', label: '书籍管理', icon: '📚', desc: '导入、书仓、缓存与阅读工具' },
+  { id: 'books', label: '书籍管理', icon: '📚', desc: '导入、本地书仓、缓存与阅读工具' },
   { id: 'data', label: '数据管理', icon: '📈', desc: '阅读统计、备份与 WebDAV' },
   { id: 'system', label: '系统', icon: '⚙️', desc: '运行状态' },
   { id: 'about', label: '关于', icon: 'ℹ️', desc: '应用信息、更新日志与版本' },
 ]
 
 const CHANGELOG = [
+  {
+    version: '2.0.23',
+    date: '2026-12-22',
+    items: [
+      '书仓统一为本地书仓：直接使用后端主机本地目录（LIBRARY_DIR，默认 data/library），不依赖第三方云盘；保留本地上传、分类、单本/批量导入书架和移出书架能力',
+    ],
+  },
   {
     version: '2.0.22',
     date: '2026-12-21',
@@ -1184,8 +1191,8 @@ onMounted(load)
             <router-link v-if="me.allowWarehouse" class="settings-row link" to="/warehouse">
               <div class="settings-row-icon">🗄️</div>
               <div class="settings-row-main">
-                <div class="settings-row-title">书仓</div>
-                <div class="settings-row-desc">批量上传本地书籍、按分类导入书架</div>
+                <div class="settings-row-title">本地书仓</div>
+                <div class="settings-row-desc">在后端本机保存书籍文件，按分类导入书架</div>
               </div>
             </router-link>
             <router-link class="settings-row link" to="/network-books">

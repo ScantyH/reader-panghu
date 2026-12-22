@@ -139,7 +139,7 @@ const PAGE_META = {
   stats: { title: '统计', subtitle: '' },
   settings: { title: '我的', subtitle: '' },
   backup: { title: '备份', subtitle: '' },
-  warehouse: { title: '书仓' },
+    warehouse: { title: '本地书仓' },
   bookmarks: { title: '书签' },
   cache: { title: '缓存' },
   replace: { title: '替换规则' },

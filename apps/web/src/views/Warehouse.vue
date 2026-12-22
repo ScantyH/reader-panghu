@@ -193,7 +193,7 @@ async function uploadFiles(event) {
     }
     await load(uploadTarget.value)
     await loadRootCategories()
-    window.__toast?.(`已导入 ${files.length} 本到${uploadTarget.value ? '分类' : '书仓根目录'}`)
+      window.__toast?.(`已导入 ${files.length} 本到${uploadTarget.value ? '分类' : '本地书仓根目录'}`)
   } catch (error) {
     window.__toast?.(error.message)
   } finally {
@@ -212,7 +212,7 @@ async function remove(path) {
 }
 
 async function removeFromShelf(file) {
-  if (!confirm(`从书架移除《${file.name}》？书仓文件会保留。`)) return
+      if (!confirm(`从书架移除《${file.name}》？本地书仓文件会保留。`)) return
   try {
     await api.warehouseRemoveFromShelf(file.path)
     window.__toast?.('已从书架移除')
@@ -235,13 +235,13 @@ onMounted(async () => {
 <template>
   <div>
     <div class="page-head">
-      <h1>书仓</h1>
+      <h1>本地书仓</h1>
       <span class="badge">{{ data.categories.length }} 个分类 · {{ data.files.length }} 本书</span>
       <div class="spacer" />
       <label class="warehouse-upload-target">
         <span>导入到</span>
         <select v-model="uploadTarget" :disabled="uploadBusy">
-          <option value="">书仓根目录</option>
+          <option value="">本地书仓根目录</option>
           <option v-for="category in rootCategories" :key="category.path" :value="category.path">{{ category.name }}</option>
         </select>
       </label>
@@ -260,7 +260,7 @@ onMounted(async () => {
     </div>
 
     <p class="muted" style="font-size: 13px; margin-top: -6px">
-      书仓是服务端的数据目录，文件夹即分类。把 txt / epub / docx / mobi / azw3 / pdf 放进来，可单本或批量导入书架。批量导入本地书籍一次最多 100 本。
+      本地书仓直接使用后端所在设备的本地数据目录（可由 LIBRARY_DIR 配置），文件夹即分类，不依赖第三方云盘。把 txt / epub / docx / mobi / azw3 / pdf 放入目录，可单本或批量导入书架；批量导入一次最多 100 本。
     </p>
 
     <div class="row" style="margin-bottom: 12px; flex-wrap: wrap">
